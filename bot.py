@@ -2160,6 +2160,9 @@ class SkyFleetController:
         if distance(drone["x"], drone["y"], ps_hub["x"], ps_hub["y"]) <= HUB_DOCK_RADIUS:
             if drone["battery"] < drone["max_battery"] - 0.1 and EnergyManager.hub_is_powered_at(ps_hid, tick, blackouts):
                 return {"type": "CHARGE", "drone_id": did, "hub_id": ps_hid, "debug_label": "pitstop"}
+            if drone["cargo"] and drone["battery"] >= drone["max_battery"] - 0.1:
+                self.pitstop_target.pop(did, None)
+                return {"type": "UNLOAD", "drone_id": did, "hub_id": ps_hid, "order_ids": list(drone["cargo"]), "debug_label": "ps_unload"}
             return {"type": "IDLE", "drone_id": did, "debug_label": "pitstop"}
         ex, ey = PhysicsTwin.safe_hub_target(drone["x"], drone["y"], ps_hub["x"], ps_hub["y"], nfzs, tick)
         return self._safe_move_or_rtb(drone, ex, ey, state, winds_seq, storms_seq, "pitstop", is_rtb=True, fcache=fcache)
