@@ -1504,13 +1504,19 @@ class SkyFleetController:
 
         draft: list[dict[str, str]] = []
         slot_idx = 0
+        scout_pref_used = False
         for dclass, count in (("HEAVY", n_heavy), ("RUNNER", n_runner), ("SCOUT", n_scout)):
             for k in range(count):
                 if dclass == "SCOUT" and k == 0 and scout_hub_pref is not None:
                     hid = scout_hub_pref
+                    scout_pref_used = True
                 else:
                     hid = hub_slots[slot_idx % len(hub_slots)]
                     slot_idx += 1
+                    if dclass == "SCOUT" and scout_pref_used and hid == scout_hub_pref and len(set(hub_slots)) > 1:
+                        hid = hub_slots[slot_idx % len(hub_slots)]
+                        slot_idx += 1
+                        scout_pref_used = False
                 draft.append({"drone_class": dclass, "home_hub": hid})
         return draft
 
