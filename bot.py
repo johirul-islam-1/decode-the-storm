@@ -58,7 +58,7 @@ CFG: dict[str, Any] = {
     "ENDGAME_START_TICK": 200,
     "ENDGAME_STOP_TOPUP_TICK": 220,
     "ENABLE_RECON": True,
-    "ENABLE_HUNGARIAN": False,      # M2
+    "ENABLE_HUNGARIAN": True,       # M2-H3 global Hungarian matching + class affinity + deadhead curb
     "ENABLE_BLACKOUT_EVAC": False,  # M2
     "ENABLE_RELAY": False,          # M3
     "HUB_EDGE_DIST": 23.5,          # 1.5 inside HUB_DOCK_RADIUS (25.0)
@@ -975,7 +975,70 @@ def sanitize_actions(raw_actions: list[dict[str, Any]], state: dict[str, Any]) -
 
 
 # ============================================================================
-# 7. SkyFleetController (M1 Safe Core)
+# 6b. Global Assignment Helper (Pure-Python Hungarian)
+# ============================================================================
+
+
+def hungarian_min_cost(cost: list[list[float]]) -> list[int]:
+    """Exact O(n^2 m) Kuhn-Munkres min-cost assignment (m >= n; pads if needed)."""
+    if not cost or not cost[0]:
+        return []
+    n = len(cost)
+    m = len(cost[0])
+    if m < n:
+        pad = n - m
+        cost = [row + [0.0] * pad for row in cost]
+        m = n
+    inf = 1e18
+    u = [0.0] * (n + 1)
+    v = [0.0] * (m + 1)
+    p = [0] * (m + 1)
+    way = [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            row_i0 = cost[i0 - 1]
+            delta = inf
+            j1 = 0
+            ui0 = u[i0]
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = row_i0[j - 1] - ui0 - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    ans = [-1] * n
+    for j in range(1, m + 1):
+        if p[j] > 0:
+            ans[p[j] - 1] = j - 1
+    return ans
+
+
+# ============================================================================
+# 7. SkyFleetController
 # ============================================================================
 
 class SkyFleetController:
@@ -1054,8 +1117,13 @@ class SkyFleetController:
         self.prev_batteries: dict[str, float] = {}
         self.prev_loaded_orders: dict[str, dict[str, Any]] = {}
         self.pitstop_target: dict[str, str] = {}
+        self.seek_target_hub: dict[str, str] = {}
         self.min_nfz_lead: int = 10
         self._obs_min_nfz_lead: int | None = None
+        h_list = list(self.hubs_static.values())
+        pd = [distance(h_list[i]["x"], h_list[i]["y"], h_list[j]["x"], h_list[j]["y"])
+              for i in range(len(h_list)) for j in range(i + 1, len(h_list))]
+        self.avg_hub_dist: float = (sum(pd) / len(pd)) if pd else 350.0
 
     def _update_trackers(self, state: dict[str, Any]) -> None:
         tick = state["tick"]
@@ -1664,7 +1732,7 @@ class SkyFleetController:
                     _, d_sel, tx, ty = best_rz
                     actions_by_drone[d_sel["id"]] = self._safe_move_or_rtb(d_sel, tx, ty, state, winds_seq, storms_seq, "rz_scan", is_rtb=False, fcache=fcache)
 
-        # 3. Empty drone dispatch (HEAVY first for >7.5 kg orders)
+        # 3. Empty drone dispatch: Global Hungarian seed matching + class affinity + deadhead curb
         class_rank = {"HEAVY": 0, "RUNNER": 1, "SCOUT": 2}
         unassigned = sorted(
             [d for d in idle_drones if d["id"] not in actions_by_drone],
@@ -1682,55 +1750,179 @@ class SkyFleetController:
         for hid in avail_by_hub:
             avail_by_hub[hid].sort(key=lambda o: (-PRIORITY_WEIGHTS.get(o["priority"], 1.0), -o["base_reward"], o["deadline_tick"], o["id"]))
 
+        here_hub_by_did: dict[str, dict[str, Any] | None] = {}
+        for d in unassigned:
+            here_hub_by_did[d["id"]] = next((h for h in hubs if distance(d["x"], d["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS), None)
+
+        has_fast_courier = any(not d["crashed"] and d["drone_class"] in ("SCOUT", "RUNNER") for d in state["drones"])
+        any_heavy_orders_global = any(o["weight"] > 7.5 for o in available)
+        heavy_at_hub = {hid: any(o["weight"] > 7.5 for o in ol) for hid, ol in avail_by_hub.items()}
+        mid_at_hub = {hid: any(4.0 < o["weight"] <= 7.5 for o in ol) for hid, ol in avail_by_hub.items()}
+
+        # Build bounded deterministic candidate order pool (guarantees all >7.5 kg + top orders per hub)
+        cand_orders: list[dict[str, Any]] = []
+        seen_coids: set[str] = set()
+        for o in sorted([x for x in available if x["weight"] > 7.5],
+                        key=lambda x: (-PRIORITY_WEIGHTS.get(x["priority"], 1.0), -x["base_reward"], x["deadline_tick"], x["id"])):
+            if len(cand_orders) < 16 and o["id"] not in seen_coids:
+                cand_orders.append(o)
+                seen_coids.add(o["id"])
+        per_hub_cap = max(6, 28 // max(1, len(hubs)))
+        for hid in sorted(avail_by_hub.keys()):
+            h_list = avail_by_hub[hid]
+            take = h_list[:per_hub_cap]
+            if CFG["ENABLE_ENDGAME"] and tick >= 215 and len(h_list) > per_hub_cap:
+                hx, hy = hubs_by_id[hid]["x"], hubs_by_id[hid]["y"]
+                take = take + sorted(h_list[per_hub_cap:], key=lambda o: (distance(hx, hy, o["x"], o["y"]), o["id"]))[:3]
+            for o in take:
+                if o["id"] not in seen_coids and len(cand_orders) < 40:
+                    cand_orders.append(o)
+                    seen_coids.add(o["id"])
+
+        matched_plan_by_did: dict[str, SortiePlan | None] = {d["id"]: None for d in unassigned}
+        local_seeds_by_did: dict[str, list[SortiePlan]] = {d["id"]: [] for d in unassigned}
+
+        if CFG["ENABLE_HUNGARIAN"] and unassigned and cand_orders:
+            n_d = len(unassigned)
+            m_o = len(cand_orders)
+            plans_mat: list[list[SortiePlan | None]] = [[None] * m_o for _ in range(n_d)]
+            adj_val: list[list[float]] = [[-1.0] * m_o for _ in range(n_d)]
+
+            for i, d in enumerate(unassigned):
+                did = d["id"]
+                dcls = d["drone_class"]
+                here_h = here_hub_by_did[did]
+                here_powered = here_h is not None and EnergyManager.hub_is_powered_at(here_h["id"], tick, blackouts)
+                prev_seek = self.seek_target_hub.get(did)
+                has_local_heavy = here_h is not None and heavy_at_hub.get(here_h["id"], False)
+                nearest_pow_d = 1e9
+                if here_h is None:
+                    for hh in hubs:
+                        if EnergyManager.hub_is_powered_at(hh["id"], tick, blackouts):
+                            dh = distance(d["x"], d["y"], hh["x"], hh["y"])
+                            if dh < nearest_pow_d:
+                                nearest_pow_d = dh
+
+                for j, o in enumerate(cand_orders):
+                    if o["weight"] > d["max_payload"] + 1e-6:
+                        continue
+                    oh = hubs_by_id[o["hub_id"]]
+                    is_local = here_h is not None and oh["id"] == here_h["id"]
+                    is_cross = here_h is not None and not is_local
+                    # Deadhead curb for docked cross-hub chases
+                    if is_cross:
+                        if here_powered and o["priority"] == "STANDARD":
+                            if distance(here_h["x"], here_h["y"], oh["x"], oh["y"]) > 0.75 * self.avg_hub_dist or d["battery"] < 0.70 * d["max_battery"]:
+                                continue
+                        if dcls == "SCOUT":
+                            if here_powered and d["battery"] < 0.50 * d["max_battery"]:
+                                continue
+                            if not EnergyManager.hub_is_powered_at(oh["id"], tick, blackouts) and o["priority"] == "STANDARD":
+                                continue
+
+                    p1 = self._evaluate_sortie(d, oh, [o], state, winds_seq, storms_seq, tpw_est, est_orders, False, fcache=fcache, alpha_pad=alpha_pad)
+                    if p1 is None:
+                        continue
+                    plans_mat[i][j] = p1
+                    if is_local and p1.pitstop_hub_id is None:
+                        local_seeds_by_did[did].append(p1)
+
+                    v = p1.score_rate
+                    # Powered-hub demand continuation bonus when ending at a different powered hub
+                    if p1.recovery_hub_id != oh["id"] and EnergyManager.hub_is_powered_at(p1.recovery_hub_id, tick + p1.total_ticks, blackouts):
+                        v += 0.03 * min(1.0, len(avail_by_hub.get(p1.recovery_hub_id, [])) / 4.0)
+                    # Class & perishable affinity
+                    if o["weight"] > 7.5:
+                        v *= 1.50
+                    elif dcls == "HEAVY":
+                        if has_local_heavy or any_heavy_orders_global:
+                            v *= 0.62 if has_local_heavy else 0.78
+                        if o["perishable"] and has_fast_courier:
+                            v *= 0.72
+                    elif dcls == "RUNNER":
+                        if o["weight"] > 4.0:
+                            v *= 1.18
+                        elif mid_at_hub.get(oh["id"], False):
+                            v *= 0.88
+                    # Airborne hysteresis (>= 12%) and distant-hub deadhead friction
+                    if here_h is None:
+                        if prev_seek == oh["id"]:
+                            v *= 1.14
+                        if o["priority"] == "STANDARD" and distance(d["x"], d["y"], oh["x"], oh["y"]) > nearest_pow_d + 140.0:
+                            v *= 0.80
+                    # Docked cross-hub deadhead friction
+                    if is_cross:
+                        if here_powered:
+                            v *= 0.78
+                        if o["priority"] == "STANDARD" and v < 0.24:
+                            continue
+                    adj_val[i][j] = v
+
+            # VROOM-style bounded Regret-2 urgency bonus (never collapses to INF on single-HEAVY orders)
+            for j in range(m_o):
+                best_i, best_v, sec_v = -1, -1.0, -1.0
+                compat_cnt = 0
+                for i in range(n_d):
+                    vij = adj_val[i][j]
+                    if vij > 0.0:
+                        compat_cnt += 1
+                        if vij > best_v:
+                            sec_v = best_v
+                            best_v = vij
+                            best_i = i
+                        elif vij > sec_v:
+                            sec_v = vij
+                if best_i >= 0:
+                    if compat_cnt == 1:
+                        adj_val[best_i][j] += 0.10 * best_v
+                    else:
+                        adj_val[best_i][j] += 0.15 * min(0.35 * best_v, best_v - sec_v)
+
+            # Build n_d x (m_o + n_d) cost matrix padded with STAY/CHARGE dummy columns
+            big_cost = 1e6
+            cost_mat: list[list[float]] = []
+            for i, d in enumerate(unassigned):
+                here_h = here_hub_by_did[d["id"]]
+                row = [-adj_val[i][j] if adj_val[i][j] > 0.0 else big_cost for j in range(m_o)]
+                dummy_row = [big_cost] * n_d
+                stay_floor = 0.0
+                if here_h is not None and EnergyManager.hub_is_powered_at(here_h["id"], tick, blackouts) and d["battery"] < 0.45 * d["max_battery"]:
+                    stay_floor = -0.05
+                dummy_row[i] = stay_floor
+                cost_mat.append(row + dummy_row)
+
+            assignment = hungarian_min_cost(cost_mat)
+            for i, j in enumerate(assignment):
+                if 0 <= j < m_o and plans_mat[i][j] is not None and adj_val[i][j] > 0.0:
+                    matched_plan_by_did[unassigned[i]["id"]] = plans_mat[i][j]
+
+        global_matched_oids: set[str] = {
+            p.order_ids[0] for p in matched_plan_by_did.values() if p is not None and p.order_ids
+        }
+
         for d in unassigned:
             did = d["id"]
-            here_hub = next((h for h in hubs if distance(d["x"], d["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS), None)
-            best_plan: SortiePlan | None = None
-            cand_hubs = ([here_hub] if here_hub is not None else []) + [h for h in hubs if here_hub is None or h["id"] != here_hub["id"]]
-
-            local_seeds: list[SortiePlan] = []
-            for h in cand_hubs:
-                h_orders = [o for o in avail_by_hub.get(h["id"], []) if o["id"] not in claimed_orders and o["weight"] <= d["max_payload"] + 1e-6]
-                if not h_orders:
-                    continue
-                if d["drone_class"] == "HEAVY":
-                    heavy_only = [o for o in h_orders if o["weight"] > 7.5]
-                    if heavy_only:
-                        h_orders = heavy_only + [o for o in h_orders if o["weight"] <= 7.5]
-                cand_list = h_orders[:8]
-                if CFG["ENABLE_ENDGAME"] and tick >= 215 and len(h_orders) > 8:
-                    seen_cids = {o["id"] for o in cand_list}
-                    nearest_extra = sorted(
-                        [o for o in h_orders[8:] if o["id"] not in seen_cids],
-                        key=lambda o: (distance(h["x"], h["y"], o["x"], o["y"]), o["id"]),
-                    )[:4]
-                    cand_list = cand_list + nearest_extra
-                for o1 in cand_list:
-                    p1 = self._evaluate_sortie(d, h, [o1], state, winds_seq, storms_seq, tpw_est, est_orders, False, fcache=fcache, alpha_pad=alpha_pad)
-                    if p1 is not None:
-                        if here_hub is not None and h["id"] == here_hub["id"] and p1.pitstop_hub_id is None:
-                            local_seeds.append(p1)
-                        if best_plan is None or p1.score_rate > best_plan.score_rate:
-                            best_plan = p1
-                if here_hub is not None and h["id"] == here_hub["id"] and best_plan is not None:
-                    break
+            here_hub = here_hub_by_did[did]
+            best_plan: SortiePlan | None = matched_plan_by_did.get(did)
+            local_seeds = local_seeds_by_did.get(did, [])
 
             # Directional 2..4-order Clarke-Wright batch expansion with Lagrangian net surplus (<=4! TSP)
             best_single_local = best_plan if (here_hub is not None and best_plan is not None and best_plan.hub_id == here_hub["id"]) else None
             if (CFG["ENABLE_BATCHING"] and local_seeds
                     and here_hub is not None and best_plan is not None
                     and best_plan.hub_id == here_hub["id"] and best_plan.pitstop_hub_id is None):
+                protected_claims = claimed_orders | (global_matched_oids - {best_plan.order_ids[0]})
                 local_seeds.sort(key=lambda sp: -sp.score_rate)
-                seed_cands = list(local_seeds[:2])
+                seed_cands = [sp for sp in local_seeds if sp.order_ids[0] not in protected_claims][:2]
                 if d["drone_class"] in ("RUNNER", "HEAVY"):
                     seed_ids = {sp.order_ids[0] for sp in seed_cands}
-                    for sp in local_seeds[2:]:
-                        if sp.order_ids[0] not in seed_ids and orders_by_id[sp.order_ids[0]]["weight"] <= 0.60 * d["max_payload"]:
+                    for sp in local_seeds:
+                        if sp.order_ids[0] not in seed_ids and sp.order_ids[0] not in protected_claims and orders_by_id[sp.order_ids[0]]["weight"] <= 0.60 * d["max_payload"]:
                             seed_cands.append(sp)
                             break
                 best_batch = self._expand_directional_batch(
                     d, here_hub, best_plan, avail_by_hub.get(here_hub["id"], []),
-                    claimed_orders, orders_by_id, state, winds_seq, storms_seq,
+                    protected_claims, orders_by_id, state, winds_seq, storms_seq,
                     tpw_est, est_orders, fcache, alpha_pad, lambda_tick,
                 )
                 for seed_p in seed_cands:
@@ -1738,7 +1930,7 @@ class SkyFleetController:
                         continue
                     exp_p = self._expand_directional_batch(
                         d, here_hub, seed_p, avail_by_hub.get(here_hub["id"], []),
-                        claimed_orders, orders_by_id, state, winds_seq, storms_seq,
+                        protected_claims, orders_by_id, state, winds_seq, storms_seq,
                         tpw_est, est_orders, fcache, alpha_pad, lambda_tick,
                     )
                     if exp_p.score_rate > best_batch.score_rate:
@@ -1768,6 +1960,7 @@ class SkyFleetController:
 
             if best_plan is not None:
                 if here_hub is not None and best_plan.hub_id == here_hub["id"]:
+                    self.seek_target_hub.pop(did, None)
                     if d["battery"] >= best_plan.req_battery:
                         for oid in best_plan.order_ids:
                             claimed_orders.add(oid)
@@ -1782,12 +1975,14 @@ class SkyFleetController:
                     th = hubs_by_id[best_plan.hub_id]
                     leg_h = Navigator.fast_estimate_leg(d["x"], d["y"], th["x"], th["y"], HUB_DOCK_RADIUS, d["drone_class"], 0.0, winds_seq[0], storms_seq[0], nfzs, tick)
                     if d["battery"] >= leg_h.battery + CFG["RTB_BATT_MARGIN"]:
-                        if leg_h.ticks <= 6:
-                            for oid in best_plan.order_ids:
-                                claimed_orders.add(oid)
+                        self.seek_target_hub[did] = th["id"]
+                        for oid in best_plan.order_ids:
+                            claimed_orders.add(oid)
                         ex, ey = PhysicsTwin.edge_target(d["x"], d["y"], th["x"], th["y"], CFG["HUB_EDGE_DIST"])
                         actions_by_drone[did] = self._safe_move_or_rtb(d, ex, ey, state, winds_seq, storms_seq, f"seek_{th['id']}", is_rtb=False, fcache=fcache)
                         continue
+
+            self.seek_target_hub.pop(did, None)
 
             if here_hub is not None:
                 powered_here = EnergyManager.hub_is_powered_at(here_hub["id"], tick, blackouts)
