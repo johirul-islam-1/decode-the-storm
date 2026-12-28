@@ -187,7 +187,7 @@ class ForecastCache:
     """Per-tick precomputed flat-tuple wind/storm/NFZ forecast and recovery cache."""
     __slots__ = (
         "base_tick", "max_ticks", "winds_xy", "storms_t", "storms_eff_t",
-        "storms_p5_t", "nfzs_p5_t", "active_nfzs_t", "all_nfzs_t", "hubs_t", "rec_cache",
+        "storms_p5_t", "nfzs_p5_t", "active_nfzs_t", "all_nfzs_t", "hubs_t", "rec_cache", "wp_cache",
     )
 
     def __init__(
@@ -238,6 +238,7 @@ class ForecastCache:
         )
         self.hubs_t: tuple[tuple[float, float], ...] = tuple((h["x"], h["y"]) for h in hubs)
         self.rec_cache: dict[tuple[Any, ...], tuple[dict[str, Any], LegResult]] = {}
+        self.wp_cache: dict[tuple[Any, ...], tuple[float, float, str | None]] = {}
 
 
 # ============================================================================
@@ -793,8 +794,27 @@ class Navigator:
         active_nfzs_t: tuple[tuple[float, float, float, float], ...],
         all_nfzs_t: tuple[tuple[float, float, float, int, int], ...],
         t_cur: int, avoid_storms: bool = True, step_len: float = 24.0,
+        wp_cache: dict[tuple[Any, ...], tuple[float, float, str | None]] | None = None,
     ) -> tuple[float, float, str | None]:
-        """Exact 2D circle-bitangent visibility waypoint around blocking NFZs/storms."""
+        """Exact 2D circle-bitangent visibility waypoint around blocking NFZs/storms (memoized per decide tick)."""
+        if wp_cache is not None:
+            wkey = (sx, sy, gx, gy, t_cur, avoid_storms, step_len)
+            hit = wp_cache.get(wkey)
+            if hit is None:
+                hit = cls._choose_waypoint_uncached(sx, sy, gx, gy, storms_t, storms_eff_t, active_nfzs_t, all_nfzs_t, t_cur, avoid_storms, step_len)
+                wp_cache[wkey] = hit
+            return hit
+        return cls._choose_waypoint_uncached(sx, sy, gx, gy, storms_t, storms_eff_t, active_nfzs_t, all_nfzs_t, t_cur, avoid_storms, step_len)
+
+    @classmethod
+    def _choose_waypoint_uncached(
+        cls, sx: float, sy: float, gx: float, gy: float,
+        storms_t: tuple[tuple[float, float, float, float], ...],
+        storms_eff_t: tuple[tuple[float, float, float, float], ...],
+        active_nfzs_t: tuple[tuple[float, float, float, float], ...],
+        all_nfzs_t: tuple[tuple[float, float, float, int, int], ...],
+        t_cur: int, avoid_storms: bool, step_len: float,
+    ) -> tuple[float, float, str | None]:
         blockers = cls._blocking_circles_t(sx, sy, gx, gy, storms_eff_t, all_nfzs_t, t_cur, avoid_storms, step_len)
         if not blockers:
             return gx, gy, None
@@ -909,7 +929,7 @@ class Navigator:
 
         goal_in_storm = _pt_in_t(gx, gy, storms_t)
         eff_avoid_storms = avoid_storms and not (allow_goal_storm and goal_in_storm)
-        wp_x, wp_y, reason = cls.choose_waypoint_t(sx, sy, gx, gy, storms_t, storms_eff_t, active_nfzs_t, all_nfzs_t, tick, eff_avoid_storms, max_spd)
+        wp_x, wp_y, reason = cls.choose_waypoint_t(sx, sy, gx, gy, storms_t, storms_eff_t, active_nfzs_t, all_nfzs_t, tick, eff_avoid_storms, max_spd, fcache.wp_cache if fcache is not None else None)
 
         storm_start = _pt_in_t(sx, sy, storms_t)
         nfz_start = _pt_in_t(sx, sy, active_nfzs_t)
@@ -939,8 +959,8 @@ class Navigator:
                 goal_at_hub = True
                 break
         candidates: list[tuple[float, float]] = [(base_ax, base_ay)]
-        # Include direct wind-compensated aim only within 1 tick of a hub dock rim so inflated NFZ waypoints never orbit a safe rim
-        if reason is not None and goal_at_hub and _hypot(gx - sx, gy - sy) <= eff_speed + 20.0:
+        # Include direct wind-compensated aim when near a hub dock rim or during RTB detours so inflated NFZ waypoints never orbit
+        if reason is not None and goal_at_hub and ((allow_goal_storm and not nfz_start) or _hypot(gx - sx, gy - sy) <= eff_speed + 20.0):
             d_ax, d_ay = PhysicsTwin.wind_compensated_aim(sx, sy, gx, gy, eff_speed, wind)
             candidates.append((d_ax, d_ay))
         if bvlen > 1e-4:
@@ -972,6 +992,8 @@ class Navigator:
         storm_pen = CFG["STORM_STEER_PENALTY"]
         best_tuple: tuple[float, float, float, float, float, bool, bool] | None = None
         best_cost = 1e18
+        best_prog_tuple: tuple[float, float, float, float, float, bool, bool] | None = None
+        best_prog_cost = 1e18
         for ax, ay in candidates:
             nx, ny, _adist, drain, s_hit, n_hit = _sim_move_t(sx, sy, ax, ay, max_spd, base_dr, pw, wx, wy, storms_t, active_nfzs_t)
             lands_at_hub = False
@@ -996,8 +1018,16 @@ class Navigator:
                 cost += (120.0 if _pt_in_t(nx, ny, storms_t) else 10.0) if storm_start else storm_pen
             if cost < best_cost:
                 best_cost, best_tuple = cost, (ax, ay, nx, ny, drain, s_hit, n_hit)
+            if allow_goal_storm and not n_hit and (not lands_in_next_nfz or lands_at_hub):
+                pc = _hypot(nx - gx, ny - gy) + 2.0 * drain + (storm_pen * 0.25 if (s_hit and eff_avoid_storms) else 0.0)
+                if pc < best_prog_cost:
+                    best_prog_cost, best_prog_tuple = pc, (ax, ay, nx, ny, drain, s_hit, n_hit)
 
         assert best_tuple is not None
+        if (allow_goal_storm and not nfz_start and best_prog_tuple is not None
+                and _hypot(best_tuple[2] - gx, best_tuple[3] - gy) > _hypot(sx - gx, sy - gy) - 1.0
+                and _hypot(best_prog_tuple[2] - gx, best_prog_tuple[3] - gy) < _hypot(sx - gx, sy - gy) - 3.0):
+            best_tuple = best_prog_tuple
         ax, ay, nx, ny, drain, s_hit, n_hit = best_tuple
         if reason is None and _hypot(ax - base_ax, ay - base_ay) > 5.0:
             if any(zst <= tick + 2 and tick <= zen for _zx, _zy, _zr, zst, zen in all_nfzs_t):
@@ -1065,7 +1095,7 @@ class Navigator:
 
             eff_avoid = avoid_storms and not _pt_in_t(gx, gy, s_cur_t)
             if act_nfz_t or all_nfzs_t or (eff_avoid and se_cur_t):
-                wp_x, wp_y, _ = cls.choose_waypoint_t(cx, cy, ex, ey, s_cur_t, se_cur_t, act_nfz_t, all_nfzs_t, t_cur, eff_avoid, max_spd)
+                wp_x, wp_y, _ = cls.choose_waypoint_t(cx, cy, ex, ey, s_cur_t, se_cur_t, act_nfz_t, all_nfzs_t, t_cur, eff_avoid, max_spd, fcache.wp_cache if fcache is not None else None)
             else:
                 wp_x, wp_y = ex, ey
 
@@ -1924,6 +1954,16 @@ class SkyFleetController:
         ax, ay, nx, ny, drain, _s_hit, n_hit, detour_lbl = Navigator.steer_one_tick(
             drone, gx, gy, wind, storms, nfzs, hubs, tick, avoid_storms=not low_batt_rtb, allow_goal_storm=is_rtb, fcache=fcache
         )
+        # Prevent RTB storm-avoidance detours from pushing a drone away from its hub against headwind/storms
+        if is_rtb and not low_batt_rtb and not n_hit:
+            d_now_g = distance(drone["x"], drone["y"], gx, gy)
+            d_nxt_g = distance(nx, ny, gx, gy)
+            if d_nxt_g >= d_now_g - 2.0 and drone["battery"] <= 0.72 * drone["max_battery"]:
+                ax_d, ay_d, nx_d, ny_d, drain_d, _sh_d, nh_d, dl_d = Navigator.steer_one_tick(
+                    drone, gx, gy, wind, storms, nfzs, hubs, tick, avoid_storms=False, allow_goal_storm=True, fcache=fcache
+                )
+                if not nh_d and distance(nx_d, ny_d, gx, gy) < d_nxt_g - 4.0 and drone["battery"] - drain_d >= CFG["STEP_CRASH_BUFFER"]:
+                    ax, ay, nx, ny, drain, n_hit, detour_lbl = ax_d, ay_d, nx_d, ny_d, drain_d, nh_d, dl_d
         if n_hit and any(distance(drone["x"], drone["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS for h in hubs):
             return {"type": "IDLE", "drone_id": did, "debug_label": "nfz_wait"}
         eff_label = detour_lbl if detour_lbl is not None else label
