@@ -14,6 +14,7 @@ Single standalone Python 3.9+ controller:
 
 from __future__ import annotations
 
+import heapq
 import itertools
 import math
 from typing import Any
@@ -59,7 +60,8 @@ CFG: dict[str, Any] = {
     "ENDGAME_STOP_TOPUP_TICK": 220,
     "ENABLE_RECON": True,
     "ENABLE_HUNGARIAN": True,       # M2-H3 global Hungarian matching + class affinity + deadhead curb
-    "ENABLE_BLACKOUT_EVAC": False,  # M2
+    "ENABLE_BITANGENT": True,       # M2-H5 exact 2D circle-bitangent visibility graph + Zermelo wind preview
+    "ENABLE_BLACKOUT_EVAC": False,  # M2-H6
     "ENABLE_RELAY": False,          # M3
     "HUB_EDGE_DIST": 23.5,          # 1.5 inside HUB_DOCK_RADIUS (25.0)
     "DELIV_EDGE_DIST": 18.5,        # 1.5 inside DELIVERY_RADIUS (20.0)
@@ -412,6 +414,25 @@ class PhysicsTwin:
         return clamp_coord(sx + dx * scale), clamp_coord(sy + dy * scale)
 
     @staticmethod
+    def safe_hub_target(
+        sx: float, sy: float, hx: float, hy: float, nfzs: list[dict[str, Any]], tick: int,
+    ) -> tuple[float, float]:
+        """Edge target on hub dock ring shifted away from any active/imminent NFZ overlapping the hub."""
+        ex, ey = PhysicsTwin.edge_target(sx, sy, hx, hy, CFG["HUB_EDGE_DIST"])
+        for z in nfzs:
+            if z["start_tick"] <= tick + 8 and tick <= z["end_tick"]:
+                if distance(ex, ey, z["x"], z["y"]) <= z["radius"] + 2.0:
+                    dx, dy = hx - z["x"], hy - z["y"]
+                    d = math.hypot(dx, dy)
+                    if d > 1e-6:
+                        ux, uy = dx / d, dy / d
+                        cand_x = clamp_coord(hx + CFG["HUB_EDGE_DIST"] * ux)
+                        cand_y = clamp_coord(hy + CFG["HUB_EDGE_DIST"] * uy)
+                        if distance(cand_x, cand_y, z["x"], z["y"]) > z["radius"] + 1.5:
+                            return cand_x, cand_y
+        return ex, ey
+
+    @staticmethod
     def wind_compensated_aim(sx: float, sy: float, gx: float, gy: float,
                              eff_speed: float, wind: dict[str, float]) -> tuple[float, float]:
         """Compute optimal wind-compensated MOVE target clamped to [0, 1000]."""
@@ -485,32 +506,238 @@ class Navigator:
         sx: float, sy: float, gx: float, gy: float,
         storms_eff_t: tuple[tuple[float, float, float, float], ...],
         all_nfzs_t: tuple[tuple[float, float, float, int, int], ...],
-        t_cur: int, avoid_storms: bool,
-    ) -> list[tuple[float, float, float, bool]]:
-        blockers: list[tuple[float, float, float, bool]] = []
-        nfz_inf = CFG["NFZ_INFLATE"]
+        t_cur: int, avoid_storms: bool, step_len: float = 24.0,
+    ) -> list[tuple[float, float, float, float, bool]]:
+        """Return blocking obstacles as (cx, cy, r_chord, r_raw, is_nfz)."""
+        blockers: list[tuple[float, float, float, float, bool]] = []
+        half_step = 0.5 * step_len
         st_inf = CFG["STORM_INFLATE"]
         for zx, zy, zr, zst, zen in all_nfzs_t:
             if t_cur > zen:
                 continue
             is_act = zst <= t_cur
             if is_act or zst <= t_cur + 12:
-                r_inf = zr + nfz_inf
-                if _seg_hits_t(sx, sy, gx, gy, ((zx, zy, r_inf, r_inf * r_inf),)):
+                r_chord = math.hypot(zr + 2.0, half_step)
+                if _seg_hits_t(sx, sy, gx, gy, ((zx, zy, r_chord, r_chord * r_chord),)):
                     if not is_act and (gx - zx) * (gx - zx) + (gy - zy) * (gy - zy) <= zr * zr:
                         continue
-                    blockers.append((zx, zy, r_inf, True))
+                    blockers.append((zx, zy, r_chord, zr, True))
         if avoid_storms and storms_eff_t:
             for cx, cy, r_eff, _ in storms_eff_t:
-                r_inf = r_eff + st_inf
-                if _seg_hits_t(sx, sy, gx, gy, ((cx, cy, r_inf, r_inf * r_inf),)):
+                r_chord = math.hypot(r_eff + 2.0, half_step)
+                r_use = max(r_chord, r_eff + st_inf)
+                if _seg_hits_t(sx, sy, gx, gy, ((cx, cy, r_use, r_use * r_use),)):
                     lim_sq = (r_eff + 2.0) * (r_eff + 2.0)
                     if (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy) <= lim_sq:
                         continue
                     if (gx - cx) * (gx - cx) + (gy - cy) * (gy - cy) <= lim_sq:
                         continue
-                    blockers.append((cx, cy, r_inf, False))
+                    blockers.append((cx, cy, r_use, r_eff, False))
         return blockers
+
+    @staticmethod
+    def _bitangent_shortest_wp(
+        sx: float, sy: float, gx: float, gy: float,
+        circles: list[tuple[float, float, float, float, bool]],
+        storms_t: tuple[tuple[float, float, float, float], ...],
+        active_nfzs_t: tuple[tuple[float, float, float, float], ...],
+        step_len: float,
+    ) -> tuple[float, float] | None:
+        """Closed-form 2D circle-bitangent visibility graph + arc Dijkstra (<=4 circles)."""
+        _hypot = math.hypot
+        _acos = math.acos
+        _atan2 = math.atan2
+        _cos = math.cos
+        _sin = math.sin
+        _pi = math.pi
+        _twopi = 2.0 * _pi
+
+        c_list = circles[:4]
+        nc = len(c_list)
+        # Nodes: (x, y, circle_idx or -1, angle)
+        nodes: list[tuple[float, float, int, float]] = [(sx, sy, -1, 0.0), (gx, gy, -1, 0.0)]
+        edges_raw: list[tuple[int, int]] = []
+        circ_nodes: list[list[tuple[float, int]]] = [[] for _ in range(nc)]
+
+        def _valid_pt(px: float, py: float, own_c: int, own_c2: int = -1) -> bool:
+            if px < 2.0 or px > 998.0 or py < 2.0 or py > 998.0:
+                return False
+            for idx_c, (ccx, ccy, crc, _crraw, _infz) in enumerate(c_list):
+                if idx_c == own_c or idx_c == own_c2:
+                    continue
+                lim = crc - 0.8
+                if (px - ccx) * (px - ccx) + (py - ccy) * (py - ccy) < lim * lim:
+                    return False
+            for zx, zy, zr, _ in active_nfzs_t:
+                lim = zr + 1.5
+                if (px - zx) * (px - zx) + (py - zy) * (py - zy) < lim * lim:
+                    return False
+            return True
+
+        def _add_node(px: float, py: float, c_idx: int, ang: float, other_c: int = -1) -> int:
+            if not _valid_pt(px, py, c_idx, other_c):
+                return -1
+            nid = len(nodes)
+            nodes.append((px, py, c_idx, ang))
+            if c_idx >= 0:
+                circ_nodes[c_idx].append((ang % _twopi, nid))
+            if other_c >= 0:
+                ocx, ocy = c_list[other_c][0], c_list[other_c][1]
+                circ_nodes[other_c].append((_atan2(py - ocy, px - ocx) % _twopi, nid))
+            return nid
+
+        # 1. Point-to-circle tangents from S (0) and G (1)
+        for p_idx, (px, py) in ((0, (sx, sy)), (1, (gx, gy))):
+            for ci, (cx, cy, rc, _rr, _is_n) in enumerate(c_list):
+                dx, dy = px - cx, py - cy
+                d = _hypot(dx, dy)
+                if d <= rc + 1e-3:
+                    # Inside circle: radial escape onto boundary
+                    if d > 1e-6:
+                        ux, uy = dx / d, dy / d
+                    else:
+                        ux, uy = 1.0, 0.0
+                    ang = _atan2(uy, ux)
+                    nid = _add_node(cx + (rc + 1.0) * ux, cy + (rc + 1.0) * uy, ci, ang)
+                    if nid >= 0:
+                        edges_raw.append((p_idx, nid))
+                    continue
+                ratio = rc / d
+                if ratio > 1.0:
+                    ratio = 1.0
+                elif ratio < -1.0:
+                    ratio = -1.0
+                alpha = _acos(ratio)
+                base = _atan2(dy, dx)
+                for sgn in (1.0, -1.0):
+                    ang = base + sgn * alpha
+                    tx, ty = cx + rc * _cos(ang), cy + rc * _sin(ang)
+                    nid = _add_node(tx, ty, ci, ang)
+                    if nid >= 0:
+                        edges_raw.append((p_idx, nid))
+
+        # 2. Circle-to-circle external/internal bitangents & overlap intersection nodes
+        for i in range(nc):
+            x1, y1, r1, _rr1, _n1 = c_list[i]
+            for j in range(i + 1, nc):
+                x2, y2, r2, _rr2, _n2 = c_list[j]
+                dx, dy = x2 - x1, y2 - y1
+                d = _hypot(dx, dy)
+                if d < 1e-4:
+                    continue
+                base = _atan2(dy, dx)
+                # External bitangents
+                if d > abs(r1 - r2) + 1e-3:
+                    val = (r1 - r2) / d
+                    val = -1.0 if val < -1.0 else (1.0 if val > 1.0 else val)
+                    beta = _acos(val)
+                    for sgn in (1.0, -1.0):
+                        ang = base + sgn * beta
+                        ca, sa = _cos(ang), _sin(ang)
+                        u = _add_node(x1 + r1 * ca, y1 + r1 * sa, i, ang)
+                        v = _add_node(x2 + r2 * ca, y2 + r2 * sa, j, ang)
+                        if u >= 0 and v >= 0:
+                            edges_raw.append((u, v))
+                # Internal bitangents
+                if d > r1 + r2 + 1e-3:
+                    val = (r1 + r2) / d
+                    val = -1.0 if val < -1.0 else (1.0 if val > 1.0 else val)
+                    beta = _acos(val)
+                    for sgn in (1.0, -1.0):
+                        ang1 = base + sgn * beta
+                        ang2 = ang1 + _pi
+                        u = _add_node(x1 + r1 * _cos(ang1), y1 + r1 * _sin(ang1), i, ang1)
+                        v = _add_node(x2 + r2 * _cos(ang2), y2 + r2 * _sin(ang2), j, ang2)
+                        if u >= 0 and v >= 0:
+                            edges_raw.append((u, v))
+                # Overlapping circles: outer union intersection points
+                elif abs(r1 - r2) < d < r1 + r2:
+                    a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+                    h_sq = r1 * r1 - a * a
+                    if h_sq > 1e-6:
+                        h = math.sqrt(h_sq)
+                        mx = x1 + a * dx / d
+                        my = y1 + a * dy / d
+                        rx, ry = -dy * h / d, dx * h / d
+                        for sgn in (1.0, -1.0):
+                            ix, iy = mx + sgn * rx, my + sgn * ry
+                            ang_i = _atan2(iy - y1, ix - x1)
+                            _add_node(ix, iy, i, ang_i, other_c=j)
+
+        n_tot = len(nodes)
+        adj: list[list[tuple[int, float]]] = [[] for _ in range(n_tot)]
+        # Build obstacle tuples for straight-segment clearance check (slightly shrunk to avoid tangent touch FP noise)
+        obs_clear = tuple((ccx, ccy, max(1.0, crc - 1.2), max(1.0, crc - 1.2) ** 2) for ccx, ccy, crc, _rr, _infz in c_list)
+        nfz_clear = tuple((zx, zy, max(1.0, zr + 0.5), max(1.0, zr + 0.5) ** 2) for zx, zy, zr, _ in active_nfzs_t)
+
+        for u, v in edges_raw:
+            ux, uy = nodes[u][0], nodes[u][1]
+            vx, vy = nodes[v][0], nodes[v][1]
+            if _seg_hits_t(ux, uy, vx, vy, obs_clear):
+                continue
+            if nfz_clear and _seg_hits_t(ux, uy, vx, vy, nfz_clear):
+                continue
+            w = _hypot(vx - ux, vy - uy)
+            if storms_t and _seg_hits_t(ux, uy, vx, vy, storms_t):
+                w += 110.0
+            adj[u].append((v, w))
+            adj[v].append((u, w))
+
+        # 3. Arc edges around each circle
+        for ci, (cx, cy, rc, _rr, _infz) in enumerate(c_list):
+            pts = circ_nodes[ci]
+            if len(pts) < 2:
+                continue
+            pts.sort(key=lambda pair: (pair[0], pair[1]))
+            k_pts = len(pts)
+            for k in range(k_pts):
+                a1, u = pts[k]
+                a2, v = pts[(k + 1) % k_pts]
+                da = (a2 - a1) % _twopi
+                if da <= 1e-6 or u == v:
+                    continue
+                mid_a = a1 + 0.5 * da
+                mx, my = cx + rc * _cos(mid_a), cy + rc * _sin(mid_a)
+                if not _valid_pt(mx, my, ci):
+                    continue
+                arc_len = rc * da
+                adj[u].append((v, arc_len))
+                adj[v].append((u, arc_len))
+
+        # 4. Tiny Dijkstra S(0) -> G(1)
+        dist = [1e18] * n_tot
+        parent = [-1] * n_tot
+        dist[0] = 0.0
+        pq: list[tuple[float, int]] = [(0.0, 0)]
+        while pq:
+            du, u = heapq.heappop(pq)
+            if du > dist[u]:
+                continue
+            if u == 1:
+                break
+            for v, w in adj[u]:
+                nd = du + w
+                if nd < dist[v]:
+                    dist[v] = nd
+                    parent[v] = u
+                    heapq.heappush(pq, (nd, v))
+
+        if dist[1] >= 1e17:
+            return None
+
+        # Reconstruct path and pick first meaningful waypoint ahead of S
+        path: list[int] = []
+        cur = 1
+        while cur != -1:
+            path.append(cur)
+            cur = parent[cur]
+        path.reverse()
+        for idx in range(1, len(path)):
+            nid = path[idx]
+            wx, wy = nodes[nid][0], nodes[nid][1]
+            if _hypot(wx - sx, wy - sy) >= min(10.0, 0.45 * step_len) or idx == len(path) - 1:
+                return wx, wy
+        return nodes[path[-1]][0], nodes[path[-1]][1]
 
     @classmethod
     def choose_waypoint_t(
@@ -519,49 +746,85 @@ class Navigator:
         storms_eff_t: tuple[tuple[float, float, float, float], ...],
         active_nfzs_t: tuple[tuple[float, float, float, float], ...],
         all_nfzs_t: tuple[tuple[float, float, float, int, int], ...],
-        t_cur: int, avoid_storms: bool = True,
+        t_cur: int, avoid_storms: bool = True, step_len: float = 24.0,
     ) -> tuple[float, float, str | None]:
-        """Fast flat-tuple analytical bypass around blocking NFZs or storms."""
-        blockers = cls._blocking_circles_t(sx, sy, gx, gy, storms_eff_t, all_nfzs_t, t_cur, avoid_storms)
+        """Exact 2D circle-bitangent visibility waypoint around blocking NFZs/storms."""
+        blockers = cls._blocking_circles_t(sx, sy, gx, gy, storms_eff_t, all_nfzs_t, t_cur, avoid_storms, step_len)
         if not blockers:
             return gx, gy, None
+        blockers.sort(key=lambda c: (0 if c[4] else 1, (sx - c[0]) * (sx - c[0]) + (sy - c[1]) * (sy - c[1])))
+        reason = "nfz_detour" if blockers[0][4] else "storm_avoid"
+
+        if CFG["ENABLE_BITANGENT"]:
+            wp = cls._bitangent_shortest_wp(sx, sy, gx, gy, blockers, storms_t, active_nfzs_t, step_len)
+            if wp is not None:
+                return wp[0], wp[1], reason
+            # Pinched corridor fallback: relax storm circles and solve NFZ-only visibility graph
+            nfz_only = [b for b in blockers if b[4]]
+            if nfz_only and len(nfz_only) < len(blockers):
+                wp2 = cls._bitangent_shortest_wp(sx, sy, gx, gy, nfz_only, (), active_nfzs_t, step_len)
+                if wp2 is not None:
+                    return wp2[0], wp2[1], "nfz_detour"
+
+        # Safe radial/perpendicular fallback if all arcs are pinched against boundary
         _hypot = math.hypot
-        if len(blockers) > 1:
-            blockers.sort(key=lambda c: (0 if c[3] else 1, (sx - c[0]) * (sx - c[0]) + (sy - c[1]) * (sy - c[1])))
-        cx, cy, r_inf, is_nfz = blockers[0]
-        reason = "nfz_detour" if is_nfz else "storm_avoid"
+        cx, cy, r_inf, _rr, _is_n = blockers[0]
         dx, dy = gx - sx, gy - sy
         d = _hypot(dx, dy)
         if d <= 1e-6:
             return gx, gy, None
         ux, uy = dx / d, dy / d
         px, py = -uy, ux
-
         best_wp: tuple[float, float] | None = None
         best_cost = 1e18
-        offset = r_inf + 14.0
+        offset = r_inf + 10.0
         for sign in (1.0, -1.0):
-            spx, spy = sign * px * offset, sign * py * offset
-            for fwd in (0.0, 0.35 * r_inf, -0.25 * r_inf):
-                wx, wy = cx + spx + ux * fwd, cy + spy + uy * fwd
-                if wx < 2.0 or wx > 998.0 or wy < 2.0 or wy > 998.0:
-                    continue
-                bad = False
-                for zx, zy, zr, _ in active_nfzs_t:
-                    if (wx - zx) * (wx - zx) + (wy - zy) * (wy - zy) <= (zr + 2.0) * (zr + 2.0):
-                        bad = True
-                        break
-                if bad:
-                    continue
-                cost = _hypot(wx - sx, wy - sy) + _hypot(gx - wx, gy - wy)
-                for scx, scy, sr, _ in storms_t:
-                    if (wx - scx) * (wx - scx) + (wy - scy) * (wy - scy) <= (sr + 2.0) * (sr + 2.0):
-                        cost += 120.0
-                if active_nfzs_t and (_seg_hits_t(sx, sy, wx, wy, active_nfzs_t) or _seg_hits_t(wx, wy, gx, gy, active_nfzs_t)):
-                    cost += 400.0
-                if cost < best_cost:
-                    best_cost, best_wp = cost, (wx, wy)
+            wx, wy = cx + sign * px * offset, cy + sign * py * offset
+            if wx < 2.0 or wx > 998.0 or wy < 2.0 or wy > 998.0:
+                continue
+            if _pt_in_t(wx, wy, active_nfzs_t):
+                continue
+            c = _hypot(wx - sx, wy - sy) + _hypot(gx - wx, gy - wy)
+            if c < best_cost:
+                best_cost, best_wp = c, (wx, wy)
         return (best_wp[0], best_wp[1], reason) if best_wp is not None else (gx, gy, reason)
+
+    @staticmethod
+    def zermelo_preview_aim(
+        sx: float, sy: float, gx: float, gy: float, eff_speed: float,
+        winds_xy: tuple[tuple[float, float], ...], wind_now: dict[str, float],
+        start_idx: int = 0,
+    ) -> tuple[float, float]:
+        """Multi-tick Zermelo net-wind preview heading in open airspace (falls back to 1-tick crabbing)."""
+        _hypot = math.hypot
+        n_w = len(winds_xy)
+        if not CFG["ENABLE_BITANGENT"] or start_idx >= n_w - 1 or eff_speed <= 1e-6:
+            return PhysicsTwin.wind_compensated_aim(sx, sy, gx, gy, eff_speed, wind_now)
+        wx_acc = 0.0
+        wy_acc = 0.0
+        max_k = min(14, n_w - start_idx)
+        for k in range(1, max_k + 1):
+            w_t = winds_xy[start_idx + k - 1]
+            wx_acc += w_t[0]
+            wy_acc += w_t[1]
+            rx = gx - (sx + wx_acc)
+            ry = gy - (sy + wy_acc)
+            rlen = _hypot(rx, ry)
+            if rlen <= k * eff_speed + 1e-6:
+                if k == 1 or rlen <= 1e-6:
+                    return PhysicsTwin.wind_compensated_aim(sx, sy, gx, gy, eff_speed, wind_now)
+                ax = sx + (rx / rlen) * eff_speed
+                ay = sy + (ry / rlen) * eff_speed
+                return clamp_coord(ax), clamp_coord(ay)
+        # Goal beyond 14-tick preview: align along net 14-tick wind-compensated vector
+        rx = gx - (sx + wx_acc)
+        ry = gy - (sy + wy_acc)
+        rlen = _hypot(rx, ry)
+        if rlen <= 1e-6:
+            return PhysicsTwin.wind_compensated_aim(sx, sy, gx, gy, eff_speed, wind_now)
+        ax = sx + (rx / rlen) * eff_speed
+        ay = sy + (ry / rlen) * eff_speed
+        return clamp_coord(ax), clamp_coord(ay)
 
     @classmethod
     def steer_one_tick(
@@ -600,12 +863,26 @@ class Navigator:
 
         goal_in_storm = _pt_in_t(gx, gy, storms_t)
         eff_avoid_storms = avoid_storms and not (allow_goal_storm and goal_in_storm)
-        wp_x, wp_y, reason = cls.choose_waypoint_t(sx, sy, gx, gy, storms_t, storms_eff_t, active_nfzs_t, all_nfzs_t, tick, eff_avoid_storms)
+        wp_x, wp_y, reason = cls.choose_waypoint_t(sx, sy, gx, gy, storms_t, storms_eff_t, active_nfzs_t, all_nfzs_t, tick, eff_avoid_storms, max_spd)
 
         storm_start = _pt_in_t(sx, sy, storms_t)
         nfz_start = _pt_in_t(sx, sy, active_nfzs_t)
         eff_speed = max_spd * (STORM_SPEED_MULT if storm_start else 1.0) * (NFZ_SPEED_MULT if nfz_start else 1.0)
-        base_ax, base_ay = PhysicsTwin.wind_compensated_aim(sx, sy, wp_x, wp_y, eff_speed, wind)
+        near_obs = storm_start or nfz_start or reason is not None
+        if not near_obs:
+            for zx, zy, zr, zst, zen in all_nfzs_t:
+                if zst <= tick + 6 and tick <= zen and (sx - zx) * (sx - zx) + (sy - zy) * (sy - zy) <= (zr + 30.0) * (zr + 30.0):
+                    near_obs = True
+                    break
+        if not near_obs and eff_avoid_storms:
+            for scx, scy, sr, _ in storms_eff_t:
+                if (sx - scx) * (sx - scx) + (sy - scy) * (sy - scy) <= (sr + 30.0) * (sr + 30.0):
+                    near_obs = True
+                    break
+        if not near_obs and fcache is not None:
+            base_ax, base_ay = cls.zermelo_preview_aim(sx, sy, wp_x, wp_y, eff_speed, fcache.winds_xy, wind, 0)
+        else:
+            base_ax, base_ay = PhysicsTwin.wind_compensated_aim(sx, sy, wp_x, wp_y, eff_speed, wind)
         bvx, bvy = base_ax - sx, base_ay - sy
         bvlen = _hypot(bvx, bvy)
 
@@ -730,7 +1007,7 @@ class Navigator:
 
             eff_avoid = avoid_storms and not _pt_in_t(gx, gy, s_cur_t)
             if act_nfz_t or all_nfzs_t or (eff_avoid and se_cur_t):
-                wp_x, wp_y, _ = cls.choose_waypoint_t(cx, cy, ex, ey, s_cur_t, se_cur_t, act_nfz_t, all_nfzs_t, t_cur, eff_avoid)
+                wp_x, wp_y, _ = cls.choose_waypoint_t(cx, cy, ex, ey, s_cur_t, se_cur_t, act_nfz_t, all_nfzs_t, t_cur, eff_avoid, max_spd)
             else:
                 wp_x, wp_y = ex, ey
 
@@ -868,12 +1145,17 @@ class EnergyManager:
                         break
 
             eff_batt = leg.battery * rtb_mult + storm_extra
-            cost = eff_batt + (500.0 if not leg.reached else 0.0) + 50.0 * leg.nfz_hits
+            arr_t = tick + leg.ticks
+            hub_nfz_pen = 0.0
+            for z in nfzs:
+                if z["start_tick"] <= arr_t <= z["end_tick"] and _hypot(hx - z["x"], hy - z["y"]) <= z["radius"] + 2.0:
+                    hub_nfz_pen = 200.0
+                    break
+            cost = eff_batt + (500.0 if not leg.reached else 0.0) + 50.0 * leg.nfz_hits + hub_nfz_pen
             adj_leg = LegResult(leg.ticks, eff_batt, leg.end_x, leg.end_y, leg.storm_ticks, leg.nfz_hits, leg.reached)
 
             if best_any is None or cost < best_any[0]:
                 best_any = (cost, h, adj_leg)
-            arr_t = tick + leg.ticks
             b_end = cls.blackout_end_if_out(h["id"], arr_t, blackouts)
             if (b_end is None or (b_end - arr_t) <= 4) and (best_powered is None or cost < best_powered[0]):
                 best_powered = (cost, h, adj_leg)
@@ -1257,7 +1539,7 @@ class SkyFleetController:
             app_t, app_b, sx, sy = 0, 0.0, drone["x"], drone["y"]
         else:
             la = _leg(drone["x"], drone["y"], hub["x"], hub["y"], HUB_DOCK_RADIUS, 0.0, tick)
-            if not la.reached:
+            if not la.reached or (exact and la.nfz_hits > 0):
                 return None
             app_t, app_b, sx, sy = la.ticks, la.battery, la.end_x, la.end_y
 
@@ -1480,9 +1762,11 @@ class SkyFleetController:
         active_nfzs = [z for z in nfzs if z["status"] == "ACTIVE"]
 
         low_batt_rtb = is_rtb and drone["battery"] <= 20.0
-        ax, ay, nx, ny, drain, _s_hit, _n_hit, detour_lbl = Navigator.steer_one_tick(
+        ax, ay, nx, ny, drain, _s_hit, n_hit, detour_lbl = Navigator.steer_one_tick(
             drone, gx, gy, wind, storms, nfzs, hubs, tick, avoid_storms=not low_batt_rtb, allow_goal_storm=is_rtb, fcache=fcache
         )
+        if n_hit and any(distance(drone["x"], drone["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS for h in hubs):
+            return {"type": "IDLE", "drone_id": did, "debug_label": "nfz_wait"}
         eff_label = detour_lbl if detour_lbl is not None else label
         lands_at_hub = any(distance(nx, ny, h["x"], h["y"]) <= HUB_DOCK_RADIUS for h in hubs)
         batt_after = drone["battery"] - drain
@@ -1678,7 +1962,7 @@ class SkyFleetController:
             if drone["battery"] < drone["max_battery"] - 0.1 and EnergyManager.hub_is_powered_at(ps_hid, tick, blackouts):
                 return {"type": "CHARGE", "drone_id": did, "hub_id": ps_hid, "debug_label": "pitstop"}
             return {"type": "IDLE", "drone_id": did, "debug_label": "pitstop"}
-        ex, ey = PhysicsTwin.edge_target(drone["x"], drone["y"], ps_hub["x"], ps_hub["y"], CFG["HUB_EDGE_DIST"])
+        ex, ey = PhysicsTwin.safe_hub_target(drone["x"], drone["y"], ps_hub["x"], ps_hub["y"], nfzs, tick)
         return self._safe_move_or_rtb(drone, ex, ey, state, winds_seq, storms_seq, "pitstop", is_rtb=True, fcache=fcache)
 
     def decide(self, state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1978,7 +2262,7 @@ class SkyFleetController:
                         self.seek_target_hub[did] = th["id"]
                         for oid in best_plan.order_ids:
                             claimed_orders.add(oid)
-                        ex, ey = PhysicsTwin.edge_target(d["x"], d["y"], th["x"], th["y"], CFG["HUB_EDGE_DIST"])
+                        ex, ey = PhysicsTwin.safe_hub_target(d["x"], d["y"], th["x"], th["y"], nfzs, tick)
                         actions_by_drone[did] = self._safe_move_or_rtb(d, ex, ey, state, winds_seq, storms_seq, f"seek_{th['id']}", is_rtb=False, fcache=fcache)
                         continue
 
@@ -2012,13 +2296,13 @@ class SkyFleetController:
                             actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "end_hover"}
                             continue
                     if tick >= self.max_ticks - 22 and any_leg.reached:
-                        ex, ey = PhysicsTwin.edge_target(d["x"], d["y"], any_h["x"], any_h["y"], CFG["HUB_EDGE_DIST"])
+                        ex, ey = PhysicsTwin.safe_hub_target(d["x"], d["y"], any_h["x"], any_h["y"], nfzs, tick)
                         actions_by_drone[did] = self._safe_move_or_rtb(d, ex, ey, state, winds_seq, storms_seq, "rtb_end", is_rtb=True, fcache=fcache)
                         continue
                 rtb_h, rtb_leg = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, True, True, fcache=fcache)
                 if not rtb_leg.reached or d["battery"] < rtb_leg.battery + 1.5:
                     rtb_h, _ = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, False, True, fcache=fcache)
-                ex, ey = PhysicsTwin.edge_target(d["x"], d["y"], rtb_h["x"], rtb_h["y"], CFG["HUB_EDGE_DIST"])
+                ex, ey = PhysicsTwin.safe_hub_target(d["x"], d["y"], rtb_h["x"], rtb_h["y"], nfzs, tick)
                 actions_by_drone[did] = self._safe_move_or_rtb(d, ex, ey, state, winds_seq, storms_seq, "rtb_safe", is_rtb=True, fcache=fcache)
 
         return sanitize_actions([actions_by_drone[d["id"]] for d in state["drones"] if d["id"] in actions_by_drone], state)
