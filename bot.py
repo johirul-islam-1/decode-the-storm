@@ -54,6 +54,9 @@ PRIORITY_WEIGHTS: dict[str, float] = {"STANDARD": 1.0, "URGENT": 2.0, "CRITICAL"
 CFG: dict[str, Any] = {
     "ENABLE_BATCHING": True,
     "ENABLE_PITSTOP": True,
+    "ENABLE_ENDGAME": True,         # M2-H4 NFZ-safe endgame horizon policy
+    "ENDGAME_START_TICK": 200,
+    "ENDGAME_STOP_TOPUP_TICK": 220,
     "ENABLE_RECON": True,
     "ENABLE_HUNGARIAN": False,      # M2
     "ENABLE_BLACKOUT_EVAC": False,  # M2
@@ -1051,6 +1054,8 @@ class SkyFleetController:
         self.prev_batteries: dict[str, float] = {}
         self.prev_loaded_orders: dict[str, dict[str, Any]] = {}
         self.pitstop_target: dict[str, str] = {}
+        self.min_nfz_lead: int = 10
+        self._obs_min_nfz_lead: int | None = None
 
     def _update_trackers(self, state: dict[str, Any]) -> None:
         tick = state["tick"]
@@ -1059,6 +1064,12 @@ class SkyFleetController:
                 self.first_warn_ticks.setdefault(s["id"], tick)
             elif s["surge_status"] == "CALM":
                 self.first_warn_ticks.pop(s["id"], None)
+        for z in state["no_fly_zones"]:
+            lead = int(z["start_tick"]) - int(z["warn_tick"])
+            if lead > 0:
+                if self._obs_min_nfz_lead is None or lead < self._obs_min_nfz_lead:
+                    self._obs_min_nfz_lead = lead
+                self.min_nfz_lead = min(14, self._obs_min_nfz_lead)
 
         cur_order_ids = {o["id"] for o in state["orders"]}
         for o in state["orders"]:
@@ -1106,6 +1117,25 @@ class SkyFleetController:
         pad_excess = max(0.0, (alive_n / max(1.0, float(online_pads))) - 1.0)
         drain_ratio = self.fleet_drain_ewma / max(1.0, CHARGE_RATE_PER_TICK * max(1, online_pads))
         return min(2.2, 1.0 + 0.55 * pad_excess + 0.45 * max(0.0, drain_ratio - 0.55))
+
+    def _endgame_hover_reserve(self, x: float, y: float, t_after: int, state: dict[str, Any]) -> float | None:
+        """Return worst-case battery to safely hover stationary from t_after..max_ticks-1, or None if NFZ-unsafe."""
+        if not CFG["ENABLE_ENDGAME"]:
+            return None
+        last_tick = self.max_ticks - 1
+        rem_ticks = max(0, self.max_ticks - t_after)
+        if rem_ticks > self.min_nfz_lead:
+            return None
+        for z in state["no_fly_zones"]:
+            if z["status"] in ("ACTIVE", "WARNING") and z["end_tick"] > t_after and z["start_tick"] <= last_tick:
+                if distance(x, y, z["x"], z["y"]) <= z["radius"] + 3.0:
+                    return None
+        if any(distance(x, y, h["x"], h["y"]) <= HUB_DOCK_RADIUS for h in state["hubs"]):
+            return 0.5
+        if rem_ticks == 0:
+            # Post tick-239 DELIVER buffer (>= 0.5 even if DELIVER occurs inside a storm)
+            return 1.0
+        return rem_ticks * (HOVER_DRAIN * STORM_BATTERY_MULT) + 1.5
 
     def _marginal_points(self, orders_seq: list[dict[str, Any]], deliv_ticks: list[int], load_tick: int,
                          delta_batt: float, tpw_est: float, est_orders: float) -> float:
@@ -1186,11 +1216,18 @@ class SkyFleetController:
             cx, cy, cur_w = leg.end_x, leg.end_y, max(0.0, cur_w - o["weight"])
 
         if valid_direct:
+            use_any_hub = CFG["ENABLE_ENDGAME"] and cur_t >= self.max_ticks - 22
             rec_h, rec_leg = EnergyManager.best_recovery_hub(
-                cx, cy, dclass, 0.0, cur_t, hubs, blackouts, winds_seq, storms_seq, nfzs, True, exact, fcache=fcache
+                cx, cy, dclass, 0.0, cur_t, hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_hub, exact, fcache=fcache
             )
-            if rec_leg.reached and rec_leg.nfz_hits == 0:
-                req_batt = flight_batt + rec_leg.battery + CFG["PLAN_BATT_MARGIN"]
+            rtb_ok = rec_leg.reached and rec_leg.nfz_hits == 0
+            rtb_req = (flight_batt + rec_leg.battery + CFG["PLAN_BATT_MARGIN"]) if rtb_ok else 1e9
+            hover_res = self._endgame_hover_reserve(cx, cy, cur_t, state) if cur_t >= CFG["ENDGAME_START_TICK"] else None
+            hover_req = (flight_batt + hover_res + 3.0) if hover_res is not None else 1e9
+            use_hover = hover_res is not None and hover_req < rtb_req
+
+            if use_hover or rtb_ok:
+                req_batt = hover_req if use_hover else rtb_req
                 if req_batt <= max_batt:
                     chg_t = 0
                     if at_src and drone["battery"] < req_batt:
@@ -1198,18 +1235,36 @@ class SkyFleetController:
                             return None
                         chg_t = int(math.ceil((req_batt - drone["battery"]) / CHARGE_RATE_PER_TICK))
                     deliv_adj = [dt + chg_t for dt in deliv_ticks]
-                    exp_buf = 2 if (exact and len(orders_seq) >= 2) else 0
+                    if use_hover and chg_t > 0:
+                        hover_res_adj = self._endgame_hover_reserve(cx, cy, cur_t + chg_t, state)
+                        if hover_res_adj is None:
+                            use_hover = False
+                            if not rtb_ok or rtb_req > max_batt:
+                                return None
+                            req_batt = rtb_req
+                            chg_t = int(math.ceil(max(0.0, req_batt - drone["battery"]) / CHARGE_RATE_PER_TICK)) if at_src else 0
+                            deliv_adj = [dt + chg_t for dt in deliv_ticks]
+                    exp_buf = 0 if (CFG["ENABLE_ENDGAME"] and tick >= 210) else (2 if (exact and len(orders_seq) >= 2) else 0)
                     if all(dt < self.max_ticks and dt <= o["expire_tick"] - exp_buf for o, dt in zip(orders_seq, deliv_adj)):
-                        tot_b = app_b + flight_batt + rec_leg.battery
-                        tot_t = app_t + chg_t + (cur_t - load_tick) + rec_leg.ticks
+                        if use_hover:
+                            rem_h = max(0, self.max_ticks - (cur_t + chg_t))
+                            tail_b = rem_h * HOVER_DRAIN
+                            tail_t = 0
+                            rec_id = hub["id"]
+                        else:
+                            tail_b = rec_leg.battery
+                            tail_t = rec_leg.ticks
+                            rec_id = rec_h["id"]
+                        tot_b = app_b + flight_batt + tail_b
+                        tot_t = app_t + chg_t + (cur_t - load_tick) + tail_t
                         pts = self._marginal_points(orders_seq, deliv_adj, load_tick + chg_t, tot_b, tpw_est, est_orders)
                         if pts > 0.0:
                             eff_t = max(1.0, float(tot_t) + alpha_pad * (tot_b / CHARGE_RATE_PER_TICK))
                             dl_buf = 1 if (not exact and len(orders_seq) >= 2) else 0
                             ot_cnt = sum(1 for o, dt in zip(orders_seq, deliv_adj) if dt <= o["deadline_tick"] - dl_buf)
-                            lbl = f"batch_{len(orders_seq)}" if len(orders_seq) > 1 else f"load_{orders_seq[0]['priority'][:4]}"
+                            lbl = f"batch_{len(orders_seq)}" if len(orders_seq) > 1 else ("end_drop" if use_hover else f"load_{orders_seq[0]['priority'][:4]}")
                             return SortiePlan(
-                                hub["id"], [o["id"] for o in orders_seq], None, rec_h["id"],
+                                hub["id"], [o["id"] for o in orders_seq], None, rec_id,
                                 req_batt, tot_t, tot_b, pts / eff_t, lbl, ot_cnt, pts, eff_t,
                             )
 
@@ -1389,13 +1444,19 @@ class SkyFleetController:
         if is_rtb or verified_drop_safe:
             return {"type": "MOVE", "drone_id": did, "x": ax, "y": ay, "debug_label": eff_label}
 
-        # In-flight Safety Gate: ensure (nx, ny) retains safe return to a powered hub
+        # In-flight Safety Gate: ensure (nx, ny) retains safe return to a powered hub (or NFZ-safe endgame hover)
+        use_any_hub = CFG["ENABLE_ENDGAME"] and tick + 1 >= self.max_ticks - 22
         _rec_h, rec_leg = EnergyManager.best_recovery_hub(
-            nx, ny, dclass, pw, tick + 1, hubs, blackouts, winds_seq, storms_seq, nfzs, True, True, fcache=fcache
+            nx, ny, dclass, pw, tick + 1, hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_hub, True, fcache=fcache
         )
-        if not rec_leg.reached or batt_after < rec_leg.battery + CFG["RTB_BATT_MARGIN"]:
+        end_hover_ok = False
+        if CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+            h_res = self._endgame_hover_reserve(nx, ny, tick + 1, state)
+            if h_res is not None and batt_after >= h_res + 0.5:
+                end_hover_ok = True
+        if not end_hover_ok and (not rec_leg.reached or batt_after < rec_leg.battery + CFG["RTB_BATT_MARGIN"]):
             rtb_h, rtb_leg = EnergyManager.best_recovery_hub(
-                drone["x"], drone["y"], dclass, pw, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, True, True, fcache=fcache
+                drone["x"], drone["y"], dclass, pw, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_hub, True, fcache=fcache
             )
             if not rtb_leg.reached or drone["battery"] < rtb_leg.battery + 1.5:
                 rtb_h, _ = EnergyManager.best_recovery_hub(
@@ -1445,7 +1506,7 @@ class SkyFleetController:
             cargo_orders.sort(key=lambda o: (o["deadline_tick"], distance(drone["x"], drone["y"], o["x"], o["y"]), o["id"]))
         target_o = cargo_orders[0]
 
-        # 1. Deliver immediately if in radius and post-drop recovery is safe
+        # 1. Deliver immediately if in radius and post-drop recovery (or NFZ-safe endgame hover) is safe
         for co in cargo_orders:
             if distance(drone["x"], drone["y"], co["x"], co["y"]) <= DELIVERY_RADIUS:
                 d_drain, d_nfz = PhysicsTwin.sim_deliver_drain(drone["x"], drone["y"], hubs, storms, active_nfzs)
@@ -1454,23 +1515,35 @@ class SkyFleetController:
                     _rh, r_leg = EnergyManager.best_recovery_hub(
                         drone["x"], drone["y"], drone["drone_class"], rem_w, tick + 1, hubs, blackouts, winds_seq, storms_seq, nfzs, False, True, fcache=fcache
                     )
-                    if r_leg.reached and drone["battery"] - d_drain >= r_leg.battery + 2.5:
+                    rtb_deliv_ok = r_leg.reached and drone["battery"] - d_drain >= r_leg.battery + 2.5
+                    hover_deliv_ok = False
+                    if CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+                        h_res = self._endgame_hover_reserve(drone["x"], drone["y"], tick + 1, state)
+                        if h_res is not None:
+                            min_after = 0.5 if tick == self.max_ticks - 1 else h_res
+                            hover_deliv_ok = (drone["battery"] - d_drain) >= min_after
+                    if rtb_deliv_ok or hover_deliv_ok:
                         self.pitstop_target.pop(did, None)
                         return {"type": "DELIVER", "drone_id": did, "order_id": co["id"], "debug_label": f"deliv_{co['priority'][:1]}"}
 
-        # 2. Check if direct delivery + recovery is safe on current battery
+        # 2. Check if direct delivery + recovery (or NFZ-safe endgame hover) is safe on current battery
         leg_drop = Navigator.exact_rollout_leg(
             drone["x"], drone["y"], target_o["x"], target_o["y"], DELIVERY_RADIUS,
             drone["drone_class"], drone["payload_weight"], tick, winds_seq, storms_seq, nfzs, 42, True, fcache=fcache
         )
         rem_w = max(0.0, drone["payload_weight"] - target_o["weight"])
+        t_after_drop = tick + leg_drop.ticks + 1
+        use_any_rec = CFG["ENABLE_ENDGAME"] and t_after_drop >= self.max_ticks - 22
         _rh, rec_leg = EnergyManager.best_recovery_hub(
-            leg_drop.end_x, leg_drop.end_y, drone["drone_class"], rem_w, tick + leg_drop.ticks + 1,
-            hubs, blackouts, winds_seq, storms_seq, nfzs, True, True, fcache=fcache
+            leg_drop.end_x, leg_drop.end_y, drone["drone_class"], rem_w, t_after_drop,
+            hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_rec, True, fcache=fcache
         )
-        direct_need = leg_drop.battery + 0.5 + rec_leg.battery + CFG["RTB_BATT_MARGIN"]
+        rtb_tail = (rec_leg.battery + CFG["RTB_BATT_MARGIN"]) if rec_leg.reached else 1e9
+        h_tail_res = self._endgame_hover_reserve(leg_drop.end_x, leg_drop.end_y, t_after_drop, state) if t_after_drop >= CFG["ENDGAME_START_TICK"] else None
+        tail_need = min(rtb_tail, h_tail_res + 0.8) if h_tail_res is not None else rtb_tail
+        direct_need = leg_drop.battery + 0.5 + tail_need
 
-        if leg_drop.reached and rec_leg.reached and drone["battery"] >= direct_need:
+        if leg_drop.reached and tail_need < 1e8 and drone["battery"] >= direct_need:
             self.pitstop_target.pop(did, None)
             ex, ey = PhysicsTwin.edge_target(drone["x"], drone["y"], target_o["x"], target_o["y"], CFG["DELIV_EDGE_DIST"])
             lbl = f"batch_{len(cargo_orders)}" if len(cargo_orders) > 1 else f"drop_{target_o['priority'][:4]}"
@@ -1479,8 +1552,20 @@ class SkyFleetController:
                 is_rtb=False, fcache=fcache, verified_drop_safe=True,
             )
 
-        # 3. Pit-stop charge (re-verify reachability every tick so wind/NFZ never strands drone!)
+        # 3. Pit-stop charge (or NFZ-safe endgame hover if no time/battery to pitstop & deliver)
         here_hub = next((h for h in hubs if distance(drone["x"], drone["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS), None)
+        if here_hub is None and CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+            h_now = self._endgame_hover_reserve(drone["x"], drone["y"], tick, state)
+            if h_now is not None and drone["battery"] >= h_now:
+                _any_h, any_leg = EnergyManager.best_recovery_hub(
+                    drone["x"], drone["y"], drone["drone_class"], drone["payload_weight"], tick,
+                    hubs, blackouts, winds_seq, storms_seq, nfzs, False, True, fcache=fcache
+                )
+                # If hub cannot be reached safely with margin, or too late to charge & deliver, hover safely to buzzer
+                if (not any_leg.reached
+                        or drone["battery"] < any_leg.battery + CFG["RTB_BATT_MARGIN"]
+                        or tick + any_leg.ticks + 4 >= self.max_ticks):
+                    return {"type": "IDLE", "drone_id": did, "debug_label": "end_hover"}
         if here_hub is not None and EnergyManager.hub_is_powered_at(here_hub["id"], tick, blackouts):
             if direct_need <= drone["max_battery"] or self.pitstop_target.get(did) == here_hub["id"]:
                 if drone["battery"] < min(drone["max_battery"], direct_need + 1.0):
@@ -1612,7 +1697,15 @@ class SkyFleetController:
                     heavy_only = [o for o in h_orders if o["weight"] > 7.5]
                     if heavy_only:
                         h_orders = heavy_only + [o for o in h_orders if o["weight"] <= 7.5]
-                for o1 in h_orders[:8]:
+                cand_list = h_orders[:8]
+                if CFG["ENABLE_ENDGAME"] and tick >= 215 and len(h_orders) > 8:
+                    seen_cids = {o["id"] for o in cand_list}
+                    nearest_extra = sorted(
+                        [o for o in h_orders[8:] if o["id"] not in seen_cids],
+                        key=lambda o: (distance(h["x"], h["y"], o["x"], o["y"]), o["id"]),
+                    )[:4]
+                    cand_list = cand_list + nearest_extra
+                for o1 in cand_list:
                     p1 = self._evaluate_sortie(d, h, [o1], state, winds_seq, storms_seq, tpw_est, est_orders, False, fcache=fcache, alpha_pad=alpha_pad)
                     if p1 is not None:
                         if here_hub is not None and h["id"] == here_hub["id"] and p1.pitstop_hub_id is None:
@@ -1698,12 +1791,13 @@ class SkyFleetController:
 
             if here_hub is not None:
                 powered_here = EnergyManager.hub_is_powered_at(here_hub["id"], tick, blackouts)
-                if powered_here and d["battery"] < d["max_battery"] - 0.5:
+                stop_topup = CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_STOP_TOPUP_TICK"]
+                if not stop_topup and powered_here and d["battery"] < d["max_battery"] - 0.5:
                     if did in EnergyManager.predict_pad_winners(here_hub["id"], hubs_by_id, blackouts, tick, charge_queues[here_hub["id"]] + [d]):
                         charge_queues[here_hub["id"]].append(d)
                         actions_by_drone[did] = {"type": "CHARGE", "drone_id": did, "hub_id": here_hub["id"], "debug_label": "top_up"}
                         continue
-                if not powered_here and d["battery"] < 0.70 * d["max_battery"]:
+                if not stop_topup and not powered_here and d["battery"] < 0.70 * d["max_battery"]:
                     alt_hubs = [h for h in hubs if h["id"] != here_hub["id"]]
                     if alt_hubs:
                         alt_h, alt_leg = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, alt_hubs, blackouts, winds_seq, storms_seq, nfzs, True, True, fcache=fcache)
@@ -1713,6 +1807,19 @@ class SkyFleetController:
                             continue
                 actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "dock_idle"}
             else:
+                if CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+                    h_res = self._endgame_hover_reserve(d["x"], d["y"], tick, state)
+                    any_h, any_leg = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, False, True, fcache=fcache)
+                    if h_res is not None and d["battery"] >= h_res:
+                        hover_burn = max(0, self.max_ticks - tick) * HOVER_DRAIN
+                        dock_burn = any_leg.battery if any_leg.reached else 1e9
+                        if not any_leg.reached or d["battery"] < any_leg.battery + 1.5 or hover_burn <= dock_burn:
+                            actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "end_hover"}
+                            continue
+                    if tick >= self.max_ticks - 22 and any_leg.reached:
+                        ex, ey = PhysicsTwin.edge_target(d["x"], d["y"], any_h["x"], any_h["y"], CFG["HUB_EDGE_DIST"])
+                        actions_by_drone[did] = self._safe_move_or_rtb(d, ex, ey, state, winds_seq, storms_seq, "rtb_end", is_rtb=True, fcache=fcache)
+                        continue
                 rtb_h, rtb_leg = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, True, True, fcache=fcache)
                 if not rtb_leg.reached or d["battery"] < rtb_leg.battery + 1.5:
                     rtb_h, _ = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, False, True, fcache=fcache)
