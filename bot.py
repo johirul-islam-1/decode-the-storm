@@ -1102,7 +1102,8 @@ class EnergyManager:
 
         _hypot = math.hypot
         spec = DRONE_SPECS[drone_class]
-        max_spd = spec["max_speed"] + 9.0  # optimistic tailwind upper bound for safe pruning
+        w0_mag = _hypot(winds_seq[0]["vx"], winds_seq[0]["vy"]) if winds_seq else 0.0
+        max_spd = spec["max_speed"] + max(9.0, WIND_DRIFT_FACTOR * w0_mag + 1.0)
         base_pw = spec["base_drain"] + WEIGHT_DRAIN_COEFF * payload_weight
         rtb_mult = CFG["RTB_SAFETY_MULT"]
         st_extra_val = CFG["STORM_HUB_EXTRA"]
@@ -1123,12 +1124,29 @@ class EnergyManager:
                 if require_power or (best_any is not None and lb_cost >= best_any[0]):
                     continue
 
+            # Aim at NFZ-free dock rim if any active/imminent NFZ overlaps this hub's dock ring
+            tx_h, ty_h, stop_r_h = hx, hy, HUB_DOCK_RADIUS
+            hub_swallowed = False
+            for z in nfzs:
+                if z["start_tick"] <= tick + 12 and tick <= z["end_tick"]:
+                    dz_h = _hypot(hx - z["x"], hy - z["y"])
+                    if dz_h + HUB_DOCK_RADIUS - 1.5 <= z["radius"]:
+                        hub_swallowed = True
+                        break
+                    if dz_h <= z["radius"] + HUB_DOCK_RADIUS + 2.0:
+                        stx, sty = PhysicsTwin.safe_hub_target(x, y, hx, hy, nfzs, tick)
+                        if _hypot(stx - z["x"], sty - z["y"]) > z["radius"] + 1.5:
+                            tx_h, ty_h, stop_r_h = stx, sty, 4.0
+                        else:
+                            hub_swallowed = True
+                        break
+
             if exact:
-                leg = Navigator.exact_rollout_leg(x, y, hx, hy, HUB_DOCK_RADIUS, drone_class, payload_weight, tick, winds_seq, storms_seq, nfzs, 38, True, fcache=fcache)
+                leg = Navigator.exact_rollout_leg(x, y, tx_h, ty_h, stop_r_h, drone_class, payload_weight, tick, winds_seq, storms_seq, nfzs, 38, True, fcache=fcache)
                 if not leg.reached:
-                    leg = Navigator.exact_rollout_leg(x, y, hx, hy, HUB_DOCK_RADIUS, drone_class, payload_weight, tick, winds_seq, storms_seq, nfzs, 42, False, fcache=fcache)
+                    leg = Navigator.exact_rollout_leg(x, y, tx_h, ty_h, stop_r_h, drone_class, payload_weight, tick, winds_seq, storms_seq, nfzs, 42, False, fcache=fcache)
             else:
-                leg = Navigator.fast_estimate_leg(x, y, hx, hy, HUB_DOCK_RADIUS, drone_class, payload_weight, winds_seq[0], storms_seq[0], nfzs, tick)
+                leg = Navigator.fast_estimate_leg(x, y, tx_h, ty_h, stop_r_h, drone_class, payload_weight, winds_seq[0], storms_seq[0], nfzs, tick)
 
             arr_dt = leg.ticks if leg.ticks <= h_max_st else h_max_st
             storm_extra = 0.0
@@ -1146,19 +1164,15 @@ class EnergyManager:
 
             eff_batt = leg.battery * rtb_mult + storm_extra
             arr_t = tick + leg.ticks
-            hub_nfz_pen = 0.0
-            for z in nfzs:
-                if z["start_tick"] <= arr_t <= z["end_tick"] and _hypot(hx - z["x"], hy - z["y"]) <= z["radius"] + 2.0:
-                    hub_nfz_pen = 200.0
-                    break
-            cost = eff_batt + (500.0 if not leg.reached else 0.0) + 50.0 * leg.nfz_hits + hub_nfz_pen
+            hub_nfz_pen = 200.0 if hub_swallowed else 0.0
+            raw_cost = eff_batt + (500.0 if not leg.reached else 0.0) + 50.0 * leg.nfz_hits
             adj_leg = LegResult(leg.ticks, eff_batt, leg.end_x, leg.end_y, leg.storm_ticks, leg.nfz_hits, leg.reached)
 
-            if best_any is None or cost < best_any[0]:
-                best_any = (cost, h, adj_leg)
+            if best_any is None or raw_cost < best_any[0]:
+                best_any = (raw_cost, h, adj_leg)
             b_end = cls.blackout_end_if_out(h["id"], arr_t, blackouts)
-            if (b_end is None or (b_end - arr_t) <= 4) and (best_powered is None or cost < best_powered[0]):
-                best_powered = (cost, h, adj_leg)
+            if (b_end is None or (b_end - arr_t) <= 4) and (best_powered is None or raw_cost + hub_nfz_pen < best_powered[0]):
+                best_powered = (raw_cost + hub_nfz_pen, h, adj_leg)
 
         res = (best_powered[1], best_powered[2]) if (require_power and best_powered is not None) else (best_any[1], best_any[2])  # type: ignore[index]
         if ckey is not None and fcache is not None:
@@ -1622,7 +1636,8 @@ class SkyFleetController:
                 cx, cy, dclass, 0.0, cur_t, hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_hub, exact, fcache=fcache
             )
             rtb_ok = rec_leg.reached and rec_leg.nfz_hits == 0
-            rtb_req = (flight_batt + rec_leg.battery + CFG["PLAN_BATT_MARGIN"]) if rtb_ok else 1e9
+            gale_extra = 0.65 * max(0.0, math.hypot(state["wind"]["vx"], state["wind"]["vy"]) - 21.5)
+            rtb_req = (flight_batt + rec_leg.battery + CFG["PLAN_BATT_MARGIN"] + gale_extra) if rtb_ok else 1e9
             hover_res = self._endgame_hover_reserve(cx, cy, cur_t, state) if cur_t >= CFG["ENDGAME_START_TICK"] else None
             hover_req = (flight_batt + hover_res + 3.0) if hover_res is not None else 1e9
             use_hover = hover_res is not None and hover_req < rtb_req
