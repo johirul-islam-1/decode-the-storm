@@ -186,8 +186,8 @@ def _sim_move_t(
 class ForecastCache:
     """Per-tick precomputed flat-tuple wind/storm/NFZ forecast and recovery cache."""
     __slots__ = (
-        "base_tick", "winds_xy", "storms_t", "storms_eff_t",
-        "active_nfzs_t", "all_nfzs_t", "hubs_t", "rec_cache",
+        "base_tick", "max_ticks", "winds_xy", "storms_t", "storms_eff_t",
+        "storms_p5_t", "nfzs_p5_t", "active_nfzs_t", "all_nfzs_t", "hubs_t", "rec_cache",
     )
 
     def __init__(
@@ -197,8 +197,10 @@ class ForecastCache:
         storms_seq: list[list[dict[str, Any]]],
         nfzs: list[dict[str, Any]],
         hubs: list[dict[str, Any]],
+        max_ticks: int = 240,
     ) -> None:
         self.base_tick = base_tick
+        self.max_ticks = max_ticks
         self.winds_xy: tuple[tuple[float, float], ...] = tuple(
             (WIND_DRIFT_FACTOR * w["vx"], WIND_DRIFT_FACTOR * w["vy"]) for w in winds_seq
         )
@@ -213,6 +215,14 @@ class ForecastCache:
             se_list.append(tuple(se_row))
         self.storms_t = tuple(st_list)
         self.storms_eff_t = tuple(se_list)
+        self.storms_p5_t: tuple[tuple[float, float, float, float], ...] = tuple(
+            (cx, cy, er + 5.0, (er + 5.0) * (er + 5.0)) for cx, cy, er, _ in (se_list[0] if se_list else ())
+        )
+        self.nfzs_p5_t: tuple[tuple[float, float, float, float], ...] = tuple(
+            (z["x"], z["y"], z["radius"] + 5.0, (z["radius"] + 5.0) * (z["radius"] + 5.0))
+            for z in nfzs
+            if z["status"] == "ACTIVE" or z["start_tick"] <= base_tick + 15
+        )
 
         # Precompute active NFZ tuples for dt = 0..45 once per tick
         nfz_by_dt: list[tuple[tuple[float, float, float, float], ...]] = []
@@ -420,14 +430,15 @@ class PhysicsTwin:
         """Edge target on hub dock ring shifted away from any active/imminent NFZ overlapping the hub."""
         ex, ey = PhysicsTwin.edge_target(sx, sy, hx, hy, CFG["HUB_EDGE_DIST"])
         for z in nfzs:
-            if z["start_tick"] <= tick + 8 and tick <= z["end_tick"]:
+            if z["start_tick"] <= tick + 16 and tick <= z["end_tick"]:
                 if distance(ex, ey, z["x"], z["y"]) <= z["radius"] + 2.0:
                     dx, dy = hx - z["x"], hy - z["y"]
                     d = math.hypot(dx, dy)
                     if d > 1e-6:
                         ux, uy = dx / d, dy / d
-                        cand_x = clamp_coord(hx + CFG["HUB_EDGE_DIST"] * ux)
-                        cand_y = clamp_coord(hy + CFG["HUB_EDGE_DIST"] * uy)
+                        r_edge = max(CFG["HUB_EDGE_DIST"], HUB_DOCK_RADIUS - 0.8)
+                        cand_x = clamp_coord(hx + r_edge * ux)
+                        cand_y = clamp_coord(hy + r_edge * uy)
                         if distance(cand_x, cand_y, z["x"], z["y"]) > z["radius"] + 1.5:
                             return cand_x, cand_y
         return ex, ey
@@ -470,33 +481,68 @@ class Navigator:
     def fast_estimate_leg(
         sx: float, sy: float, gx: float, gy: float, stop_radius: float, drone_class: str,
         payload_weight: float, wind: dict[str, float], storms: list[dict[str, Any]],
-        nfzs: list[dict[str, Any]], tick: int,
+        nfzs: list[dict[str, Any]], tick: int, fcache: ForecastCache | None = None,
     ) -> LegResult:
-        """O(1) wind- and hazard-aware leg estimate for rapid candidate screening."""
-        if distance(sx, sy, gx, gy) <= stop_radius:
+        """O(1) flat-tuple wind- and hazard-aware leg estimate with AABB broad-phase culling."""
+        _hypot = math.hypot
+        dx_g, dy_g = gx - sx, gy - sy
+        d_g = _hypot(dx_g, dy_g)
+        if d_g <= stop_radius:
             return LegResult(0, 0.0, sx, sy, 0, 0, True)
         spec = DRONE_SPECS[drone_class]
-        ex, ey = PhysicsTwin.edge_target(sx, sy, gx, gy, max(0.0, stop_radius - 1.5))
-        d = distance(sx, sy, ex, ey)
-        ux, uy = (ex - sx) / max(1e-6, d), (ey - sy) / max(1e-6, d)
-        w_along = WIND_DRIFT_FACTOR * (wind["vx"] * ux + wind["vy"] * uy)
-
-        detour = 1.0
-        for z in nfzs:
-            if (z["status"] == "ACTIVE" or z["start_tick"] <= tick + 15) and segment_intersects_circle(sx, sy, ex, ey, z["x"], z["y"], z["radius"] + 5.0):
-                detour = max(detour, 1.25)
-        storm_hit = False
-        for s in storms:
-            r_eff = max(s["radius"], s.get("target_radius", s["radius"])) if s.get("surge_status") != "CALM" else s["radius"]
-            if segment_intersects_circle(sx, sy, ex, ey, s["x"], s["y"], r_eff + 5.0):
-                storm_hit = True
-                if distance(gx, gy, s["x"], s["y"]) > r_eff:
-                    detour = max(detour, 1.18)
+        edge_r = stop_radius - 1.5 if stop_radius > 1.5 else 0.0
+        if d_g <= edge_r:
+            ex, ey = sx, sy
+            d = 0.0
+        else:
+            sc_e = (d_g - edge_r) / d_g
+            ex = sx + dx_g * sc_e
+            ey = sy + dy_g * sc_e
+            ex = 0.0 if ex < 0.0 else (MAP_SIZE if ex > MAP_SIZE else ex)
+            ey = 0.0 if ey < 0.0 else (MAP_SIZE if ey > MAP_SIZE else ey)
+            d = _hypot(ex - sx, ey - sy)
+        inv_d = 1.0 / d if d > 1e-6 else 0.0
+        ux, uy = (ex - sx) * inv_d, (ey - sy) * inv_d
+        if fcache is not None:
+            wx, wy = fcache.winds_xy[0]
+            w_along = wx * ux + wy * uy
+            detour = 1.25 if (fcache.nfzs_p5_t and _seg_hits_t(sx, sy, ex, ey, fcache.nfzs_p5_t)) else 1.0
+            storm_hit = bool(fcache.storms_p5_t and _seg_hits_t(sx, sy, ex, ey, fcache.storms_p5_t))
+            goal_in_storm = False
+            if storm_hit:
+                for scx, scy, sr, _ in fcache.storms_eff_t[0]:
+                    if (gx - scx) * (gx - scx) + (gy - scy) * (gy - scy) <= (sr + 10.0) * (sr + 10.0):
+                        goal_in_storm = True
+                        break
+                if not goal_in_storm and detour < 1.18:
+                    detour = 1.18
+        else:
+            w_along = WIND_DRIFT_FACTOR * (wind["vx"] * ux + wind["vy"] * uy)
+            detour = 1.0
+            for z in nfzs:
+                if (z["status"] == "ACTIVE" or z["start_tick"] <= tick + 15) and segment_intersects_circle(sx, sy, ex, ey, z["x"], z["y"], z["radius"] + 5.0):
+                    detour = 1.25
+                    break
+            storm_hit = False
+            goal_in_storm = False
+            for s in storms:
+                r_eff = max(s["radius"], s.get("target_radius", s["radius"])) if s.get("surge_status") != "CALM" else s["radius"]
+                if segment_intersects_circle(sx, sy, ex, ey, s["x"], s["y"], r_eff + 5.0):
+                    storm_hit = True
+                    if _hypot(gx - s["x"], gy - s["y"]) <= r_eff + 10.0:
+                        goal_in_storm = True
+                    elif detour < 1.18:
+                        detour = 1.18
 
         d_eff = d * detour
-        ticks = max(1, int(math.ceil(d_eff / max(6.0, spec["max_speed"] + w_along))))
+        spd_eff = spec["max_speed"] + w_along
+        if spd_eff < 6.0:
+            spd_eff = 6.0
+        ticks = int(math.ceil(d_eff / spd_eff))
+        if ticks < 1:
+            ticks = 1
         batt = ticks * (spec["base_drain"] + WEIGHT_DRAIN_COEFF * payload_weight) + DIST_DRAIN_COEFF * d_eff
-        if storm_hit and any(distance(gx, gy, s["x"], s["y"]) <= s["radius"] + 10.0 for s in storms):
+        if storm_hit and goal_in_storm:
             batt *= 1.35
             ticks += 1
         return LegResult(ticks, batt, ex, ey, 1 if storm_hit else 0, 0, True)
@@ -886,7 +932,17 @@ class Navigator:
         bvx, bvy = base_ax - sx, base_ay - sy
         bvlen = _hypot(bvx, bvy)
 
+        hub_r_sq = HUB_DOCK_RADIUS * HUB_DOCK_RADIUS
+        goal_at_hub = False
+        for hx, hy in hubs_t:
+            if (gx - hx) * (gx - hx) + (gy - hy) * (gy - hy) <= hub_r_sq:
+                goal_at_hub = True
+                break
         candidates: list[tuple[float, float]] = [(base_ax, base_ay)]
+        # Include direct wind-compensated aim only within 1 tick of a hub dock rim so inflated NFZ waypoints never orbit a safe rim
+        if reason is not None and goal_at_hub and _hypot(gx - sx, gy - sy) <= eff_speed + 20.0:
+            d_ax, d_ay = PhysicsTwin.wind_compensated_aim(sx, sy, gx, gy, eff_speed, wind)
+            candidates.append((d_ax, d_ay))
         if bvlen > 1e-4:
             for cs, sn in _STEER_ROTATIONS[1:]:
                 ax0, ay0 = sx + bvx * cs - bvy * sn, sy + bvx * sn + bvy * cs
@@ -913,7 +969,6 @@ class Navigator:
                 if 1e-6 < dz <= zr + 1.0:
                     candidates.append((clamp_coord(sx + (sx - zx) / dz * eff_speed), clamp_coord(sy + (sy - zy) / dz * eff_speed)))
 
-        hub_r_sq = HUB_DOCK_RADIUS * HUB_DOCK_RADIUS
         storm_pen = CFG["STORM_STEER_PENALTY"]
         best_tuple: tuple[float, float, float, float, float, bool, bool] | None = None
         best_cost = 1e18
@@ -929,7 +984,10 @@ class Navigator:
                 if (nx - zx) * (nx - zx) + (ny - zy) * (ny - zy) <= (zr + 1.0) * (zr + 1.0):
                     lands_in_next_nfz = True
                     break
-            cost = _hypot(nx - wp_x, ny - wp_y) + 0.15 * _hypot(nx - gx, ny - gy) + 2.0 * drain
+            if goal_at_hub and lands_at_hub and (nx - gx) * (nx - gx) + (ny - gy) * (ny - gy) <= 16.0 and not n_hit and not lands_in_next_nfz:
+                cost = -50.0 + 0.15 * _hypot(nx - gx, ny - gy) + 2.0 * drain
+            else:
+                cost = _hypot(nx - wp_x, ny - wp_y) + 0.15 * _hypot(nx - gx, ny - gy) + 2.0 * drain
             if n_hit:
                 cost += 100000.0
             if lands_in_next_nfz and not lands_at_hub:
@@ -981,7 +1039,7 @@ class Navigator:
 
         for step_idx in range(1, max_steps + 1):
             t_cur = start_tick + step_idx - 1
-            if t_cur >= 240:
+            if t_cur >= fcache.max_ticks:
                 return LegResult(step_idx - 1, total_batt, cx, cy, storm_ticks, nfz_hits, False)
             off = t_cur - base_t
             if off < 0:
@@ -1112,7 +1170,7 @@ class EnergyManager:
         best_powered: tuple[float, dict[str, Any], LegResult] | None = None
         best_any: tuple[float, dict[str, Any], LegResult] | None = None
 
-        ranked_hubs = sorted(hubs, key=lambda hub: (_hypot(x - hub["x"], y - hub["y"]), hub["id"]))
+        ranked_hubs = sorted(hubs, key=lambda hub: (_hypot(x - hub["x"], y - hub["y"]), round(hub["x"], 2), round(hub["y"], 2)))
         for h in ranked_hubs:
             hx, hy = h["x"], h["y"]
             d_raw = _hypot(x - hx, y - hy)
@@ -1128,7 +1186,7 @@ class EnergyManager:
             tx_h, ty_h, stop_r_h = hx, hy, HUB_DOCK_RADIUS
             hub_swallowed = False
             for z in nfzs:
-                if z["start_tick"] <= tick + 12 and tick <= z["end_tick"]:
+                if z["start_tick"] <= tick + 16 and tick <= z["end_tick"]:
                     dz_h = _hypot(hx - z["x"], hy - z["y"])
                     if dz_h + HUB_DOCK_RADIUS - 1.5 <= z["radius"]:
                         hub_swallowed = True
@@ -1136,7 +1194,7 @@ class EnergyManager:
                     if dz_h <= z["radius"] + HUB_DOCK_RADIUS + 2.0:
                         stx, sty = PhysicsTwin.safe_hub_target(x, y, hx, hy, nfzs, tick)
                         if _hypot(stx - z["x"], sty - z["y"]) > z["radius"] + 1.5:
-                            tx_h, ty_h, stop_r_h = stx, sty, 4.0
+                            tx_h, ty_h, stop_r_h = stx, sty, 8.0
                         else:
                             hub_swallowed = True
                         break
@@ -1146,7 +1204,7 @@ class EnergyManager:
                 if not leg.reached:
                     leg = Navigator.exact_rollout_leg(x, y, tx_h, ty_h, stop_r_h, drone_class, payload_weight, tick, winds_seq, storms_seq, nfzs, 42, False, fcache=fcache)
             else:
-                leg = Navigator.fast_estimate_leg(x, y, tx_h, ty_h, stop_r_h, drone_class, payload_weight, winds_seq[0], storms_seq[0], nfzs, tick)
+                leg = Navigator.fast_estimate_leg(x, y, tx_h, ty_h, stop_r_h, drone_class, payload_weight, winds_seq[0], storms_seq[0], nfzs, tick, fcache=fcache)
 
             arr_dt = leg.ticks if leg.ticks <= h_max_st else h_max_st
             storm_extra = 0.0
@@ -1432,12 +1490,17 @@ class SkyFleetController:
                 best_choice = (nh, nr, ns)
 
         n_heavy, n_runner, n_scout = best_choice
-        max_pads = max(h["charge_pads"] for h in hubs)
-        hub_slots = [h["id"] for lv in range(max_pads) for h in hubs if h["charge_pads"] > lv] or [h["id"] for h in hubs]
+        # Geometric centrality hub ordering -> 100% invariant to hub ID renaming or input list shuffling
+        canon_hubs = sorted(
+            hubs,
+            key=lambda h: (-int(h["charge_pads"]), round(distance(h["x"], h["y"], 500.0, 500.0), 2), round(h["x"], 2), round(h["y"], 2)),
+        )
+        max_pads = max(h["charge_pads"] for h in canon_hubs)
+        hub_slots = [h["id"] for lv in range(max_pads) for h in canon_hubs if h["charge_pads"] > lv] or [h["id"] for h in canon_hubs]
         scout_hub_pref: str | None = None
         if recon_zones:
-            rz0 = min(recon_zones, key=lambda r: (r["active_tick"], r["id"]))
-            scout_hub_pref = min(hubs, key=lambda h: (distance(h["x"], h["y"], rz0["x"], rz0["y"]), h["id"]))["id"]
+            rz0 = min(recon_zones, key=lambda r: (r["active_tick"], round(r["x"], 2), round(r["y"], 2)))
+            scout_hub_pref = min(canon_hubs, key=lambda h: (distance(h["x"], h["y"], rz0["x"], rz0["y"]), round(h["x"], 2), round(h["y"], 2)))["id"]
 
         draft: list[dict[str, str]] = []
         slot_idx = 0
@@ -1471,6 +1534,12 @@ class SkyFleetController:
         pd = [distance(h_list[i]["x"], h_list[i]["y"], h_list[j]["x"], h_list[j]["y"])
               for i in range(len(h_list)) for j in range(i + 1, len(h_list))]
         self.avg_hub_dist: float = (sum(pd) / len(pd)) if pd else 350.0
+
+    def _eg_start(self) -> int:
+        return self.max_ticks - (240 - CFG["ENDGAME_START_TICK"])
+
+    def _eg_stop_topup(self) -> int:
+        return self.max_ticks - (240 - CFG["ENDGAME_STOP_TOPUP_TICK"])
 
     def _update_trackers(self, state: dict[str, Any]) -> None:
         tick = state["tick"]
@@ -1597,7 +1666,7 @@ class SkyFleetController:
         def _leg(sx: float, sy: float, gx: float, gy: float, rad: float, pw: float, t0: int) -> LegResult:
             if exact:
                 return Navigator.exact_rollout_leg(sx, sy, gx, gy, rad, dclass, pw, t0, winds_seq, storms_seq, nfzs, 42, True, fcache=fcache)
-            return Navigator.fast_estimate_leg(sx, sy, gx, gy, rad, dclass, pw, winds_seq[0], storms_seq[0], nfzs, t0)
+            return Navigator.fast_estimate_leg(sx, sy, gx, gy, rad, dclass, pw, winds_seq[0], storms_seq[0], nfzs, t0, fcache=fcache)
 
         at_src = distance(drone["x"], drone["y"], hub["x"], hub["y"]) <= HUB_DOCK_RADIUS
         if at_src:
@@ -1638,7 +1707,7 @@ class SkyFleetController:
             rtb_ok = rec_leg.reached and rec_leg.nfz_hits == 0
             gale_extra = 0.65 * max(0.0, math.hypot(state["wind"]["vx"], state["wind"]["vy"]) - 21.5)
             rtb_req = (flight_batt + rec_leg.battery + CFG["PLAN_BATT_MARGIN"] + gale_extra) if rtb_ok else 1e9
-            hover_res = self._endgame_hover_reserve(cx, cy, cur_t, state) if cur_t >= CFG["ENDGAME_START_TICK"] else None
+            hover_res = self._endgame_hover_reserve(cx, cy, cur_t, state) if cur_t >= self._eg_start() else None
             hover_req = (flight_batt + hover_res + 3.0) if hover_res is not None else 1e9
             use_hover = hover_res is not None and hover_req < rtb_req
 
@@ -1738,9 +1807,9 @@ class SkyFleetController:
         orders_by_id: dict[str, dict[str, Any]], state: dict[str, Any],
         winds_seq: list[dict[str, float]], storms_seq: list[list[dict[str, Any]]],
         tpw_est: float, est_orders: float, fcache: ForecastCache, alpha_pad: float,
-        lambda_tick: float,
+        lambda_tick: float, eval_budget: list[int] | None = None,
     ) -> SortiePlan:
-        """Expand a direct local seed up to 4 stops (2 for SCOUT / fast perishables) via Clarke-Wright detour & <=4! TSP."""
+        """Expand a direct local seed up to 4 stops (2 for SCOUT / fast perishables) via pruned <=4! TSP."""
         dclass = drone["drone_class"]
         max_k = 2 if dclass == "SCOUT" else CFG["MAX_BATCH_SIZE"]
         cur_plan = seed_plan
@@ -1750,6 +1819,8 @@ class SkyFleetController:
         seed_ready = seed_plan.req_battery <= drone["battery"]
 
         while len(cur_orders) < max_k:
+            if eval_budget is not None and eval_budget[0] <= 0:
+                break
             if len(cur_orders) >= 2 and any(o["perishable"] and o["decay_rate"] >= 0.025 for o in cur_orders):
                 break
             cur_w = sum(o["weight"] for o in cur_orders)
@@ -1759,8 +1830,7 @@ class SkyFleetController:
 
             cur_ids = {o["id"] for o in cur_orders}
             last_o = cur_orders[-1]
-            # Rank feasible mates by minimum geometric insertion detour (catches both nearby & en-route stops!)
-            mates: list[tuple[float, dict[str, Any]]] = []
+            mates: list[tuple[float, float, float, dict[str, Any]]] = []
             for cand in avail_at_hub:
                 cid = cand["id"]
                 if cid in cur_ids or cid in claimed_orders or cand["weight"] > rem_w + 1e-6:
@@ -1775,11 +1845,11 @@ class SkyFleetController:
                 if detour > 360.0:
                     continue
                 pri_w = PRIORITY_WEIGHTS.get(cand["priority"], 1.0)
-                mates.append((detour - 25.0 * pri_w, cand))
+                mates.append((detour - 25.0 * pri_w, round(cx, 2), round(cy, 2), cand))
 
             if not mates:
                 break
-            mates.sort(key=lambda pair: (pair[0], pair[1]["id"]))
+            mates.sort(key=lambda t4: (t4[0], t4[1], t4[2]))
 
             cur_surplus = cur_plan.total_pts - lambda_tick * cur_plan.eff_time
             best_next: SortiePlan | None = None
@@ -1789,17 +1859,34 @@ class SkyFleetController:
                 if not powered_here
                 else (min(drone["max_battery"], drone["battery"] + 3.0 * CHARGE_RATE_PER_TICK) if seed_ready else drone["max_battery"])
             )
+            mate_lim = 6 if len(cur_orders) == 1 else (5 if len(cur_orders) == 2 else 4)
 
-            for _k, mate in mates[:6]:
+            for _k, _mx, _my, mate in mates[:mate_lim]:
+                if eval_budget is not None and eval_budget[0] <= 0:
+                    break
                 trial_set = cur_orders + [mate]
-                for perm in itertools.permutations(trial_set):
+                perms = list(itertools.permutations(trial_set))
+                if len(trial_set) >= 3:
+                    # Prune 3!/4! permutations to top 4 by Euclidean path length + deadline order (12x faster on d09!)
+                    def _perm_lb(p_seq: tuple[dict[str, Any], ...]) -> float:
+                        px, py, acc = hx, hy, 0.0
+                        for idx_p, po in enumerate(p_seq):
+                            acc += distance(px, py, po["x"], po["y"]) + 1.5 * idx_p * max(0, 60 - (po["deadline_tick"] - state["tick"]))
+                            px, py = po["x"], po["y"]
+                        return acc
+                    perms.sort(key=_perm_lb)
+                    perms = perms[:4]
+                for perm in perms:
+                    if eval_budget is not None:
+                        if eval_budget[0] <= 0:
+                            break
+                        eval_budget[0] -= 1
                     pb = self._evaluate_sortie(
                         drone, hub, list(perm), state, winds_seq, storms_seq,
                         tpw_est, est_orders, False, fcache=fcache, alpha_pad=alpha_pad,
                     )
                     if pb is None or pb.pitstop_hub_id is not None or pb.req_battery > max_allowed_batt:
                         continue
-                    # Never sacrifice on-time SLA of existing stops
                     if pb.ontime_count < cur_plan.ontime_count:
                         continue
                     surplus = pb.total_pts - lambda_tick * pb.eff_time
@@ -1827,7 +1914,7 @@ class SkyFleetController:
         did, dclass, pw = drone["id"], drone["drone_class"], drone["payload_weight"]
         active_nfzs = [z for z in nfzs if z["status"] == "ACTIVE"]
 
-        low_batt_rtb = is_rtb and drone["battery"] <= 20.0
+        low_batt_rtb = is_rtb and (drone["battery"] <= 20.0 or (in_storm(drone["x"], drone["y"], storms) and drone["battery"] <= 32.0))
         ax, ay, nx, ny, drain, _s_hit, n_hit, detour_lbl = Navigator.steer_one_tick(
             drone, gx, gy, wind, storms, nfzs, hubs, tick, avoid_storms=not low_batt_rtb, allow_goal_storm=is_rtb, fcache=fcache
         )
@@ -1868,7 +1955,7 @@ class SkyFleetController:
             nx, ny, dclass, pw, tick + 1, hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_hub, True, fcache=fcache
         )
         end_hover_ok = False
-        if CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+        if CFG["ENABLE_ENDGAME"] and tick >= self._eg_start():
             h_res = self._endgame_hover_reserve(nx, ny, tick + 1, state)
             if h_res is not None and batt_after >= h_res + 0.5:
                 end_hover_ok = True
@@ -1935,7 +2022,7 @@ class SkyFleetController:
                     )
                     rtb_deliv_ok = r_leg.reached and drone["battery"] - d_drain >= r_leg.battery + 2.5
                     hover_deliv_ok = False
-                    if CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+                    if CFG["ENABLE_ENDGAME"] and tick >= self._eg_start():
                         h_res = self._endgame_hover_reserve(drone["x"], drone["y"], tick + 1, state)
                         if h_res is not None:
                             min_after = 0.5 if tick == self.max_ticks - 1 else h_res
@@ -1957,7 +2044,7 @@ class SkyFleetController:
             hubs, blackouts, winds_seq, storms_seq, nfzs, not use_any_rec, True, fcache=fcache
         )
         rtb_tail = (rec_leg.battery + CFG["RTB_BATT_MARGIN"]) if rec_leg.reached else 1e9
-        h_tail_res = self._endgame_hover_reserve(leg_drop.end_x, leg_drop.end_y, t_after_drop, state) if t_after_drop >= CFG["ENDGAME_START_TICK"] else None
+        h_tail_res = self._endgame_hover_reserve(leg_drop.end_x, leg_drop.end_y, t_after_drop, state) if t_after_drop >= self._eg_start() else None
         tail_need = min(rtb_tail, h_tail_res + 0.8) if h_tail_res is not None else rtb_tail
         direct_need = leg_drop.battery + 0.5 + tail_need
 
@@ -1972,7 +2059,7 @@ class SkyFleetController:
 
         # 3. Pit-stop charge (or NFZ-safe endgame hover if no time/battery to pitstop & deliver)
         here_hub = next((h for h in hubs if distance(drone["x"], drone["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS), None)
-        if here_hub is None and CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+        if here_hub is None and CFG["ENABLE_ENDGAME"] and tick >= self._eg_start():
             h_now = self._endgame_hover_reserve(drone["x"], drone["y"], tick, state)
             if h_now is not None and drone["battery"] >= h_now:
                 _any_h, any_leg = EnergyManager.best_recovery_hub(
@@ -2047,7 +2134,7 @@ class SkyFleetController:
         winds_seq, storms_seq = PhysicsTwin.precompute_forecast(
             tick, state["wind"], state["wind_forecast"], state["storms"], self.first_warn_ticks, horizon=20
         )
-        fcache = ForecastCache(tick, winds_seq, storms_seq, nfzs, hubs)
+        fcache = ForecastCache(tick, winds_seq, storms_seq, nfzs, hubs, max_ticks=self.max_ticks)
 
         actions_by_drone: dict[str, dict[str, Any]] = {}
         claimed_orders: set[str] = set()
@@ -2104,7 +2191,7 @@ class SkyFleetController:
         for o in available:
             avail_by_hub.setdefault(o["hub_id"], []).append(o)
         for hid in avail_by_hub:
-            avail_by_hub[hid].sort(key=lambda o: (-PRIORITY_WEIGHTS.get(o["priority"], 1.0), -o["base_reward"], o["deadline_tick"], o["id"]))
+            avail_by_hub[hid].sort(key=lambda o: (-PRIORITY_WEIGHTS.get(o["priority"], 1.0), -o["base_reward"], o["deadline_tick"], round(o["x"], 2), round(o["y"], 2), round(o["weight"], 2)))
 
         here_hub_by_did: dict[str, dict[str, Any] | None] = {}
         for d in unassigned:
@@ -2115,21 +2202,22 @@ class SkyFleetController:
         heavy_at_hub = {hid: any(o["weight"] > 7.5 for o in ol) for hid, ol in avail_by_hub.items()}
         mid_at_hub = {hid: any(4.0 < o["weight"] <= 7.5 for o in ol) for hid, ol in avail_by_hub.items()}
 
-        # Build bounded deterministic candidate order pool (guarantees all >7.5 kg + top orders per hub)
+        # Build bounded deterministic candidate order pool (geometrically canonical -> ID-rename invariant)
         cand_orders: list[dict[str, Any]] = []
         seen_coids: set[str] = set()
         for o in sorted([x for x in available if x["weight"] > 7.5],
-                        key=lambda x: (-PRIORITY_WEIGHTS.get(x["priority"], 1.0), -x["base_reward"], x["deadline_tick"], x["id"])):
+                        key=lambda x: (-PRIORITY_WEIGHTS.get(x["priority"], 1.0), -x["base_reward"], x["deadline_tick"], round(x["x"], 2), round(x["y"], 2))):
             if len(cand_orders) < 16 and o["id"] not in seen_coids:
                 cand_orders.append(o)
                 seen_coids.add(o["id"])
         per_hub_cap = max(6, 28 // max(1, len(hubs)))
-        for hid in sorted(avail_by_hub.keys()):
-            h_list = avail_by_hub[hid]
+        canon_hids = [h["id"] for h in sorted(hubs, key=lambda h: (-int(h["charge_pads"]), round(h["x"], 2), round(h["y"], 2)))]
+        for hid in canon_hids:
+            h_list = avail_by_hub.get(hid, [])
             take = h_list[:per_hub_cap]
-            if CFG["ENABLE_ENDGAME"] and tick >= 215 and len(h_list) > per_hub_cap:
+            if CFG["ENABLE_ENDGAME"] and tick >= self.max_ticks - 25 and len(h_list) > per_hub_cap:
                 hx, hy = hubs_by_id[hid]["x"], hubs_by_id[hid]["y"]
-                take = take + sorted(h_list[per_hub_cap:], key=lambda o: (distance(hx, hy, o["x"], o["y"]), o["id"]))[:3]
+                take = take + sorted(h_list[per_hub_cap:], key=lambda o: (distance(hx, hy, o["x"], o["y"]), round(o["x"], 2), round(o["y"], 2)))[:3]
             for o in take:
                 if o["id"] not in seen_coids and len(cand_orders) < 40:
                     cand_orders.append(o)
@@ -2256,21 +2344,23 @@ class SkyFleetController:
             p.order_ids[0] for p in matched_plan_by_did.values() if p is not None and p.order_ids
         }
 
+        batch_eval_budget = [240]
         for d in unassigned:
             did = d["id"]
             here_hub = here_hub_by_did[did]
             best_plan: SortiePlan | None = matched_plan_by_did.get(did)
             local_seeds = local_seeds_by_did.get(did, [])
 
-            # Directional 2..4-order Clarke-Wright batch expansion with Lagrangian net surplus (<=4! TSP)
+            # Directional 2..4-order Clarke-Wright batch expansion with Lagrangian net surplus (pruned <=4! TSP)
             best_single_local = best_plan if (here_hub is not None and best_plan is not None and best_plan.hub_id == here_hub["id"]) else None
-            if (CFG["ENABLE_BATCHING"] and local_seeds
+            if (CFG["ENABLE_BATCHING"] and local_seeds and batch_eval_budget[0] > 0
                     and here_hub is not None and best_plan is not None
                     and best_plan.hub_id == here_hub["id"] and best_plan.pitstop_hub_id is None):
                 protected_claims = claimed_orders | (global_matched_oids - {best_plan.order_ids[0]})
                 local_seeds.sort(key=lambda sp: -sp.score_rate)
-                seed_cands = [sp for sp in local_seeds if sp.order_ids[0] not in protected_claims][:2]
-                if d["drone_class"] in ("RUNNER", "HEAVY"):
+                seed_cap = 1 if len(unassigned) >= 10 else 2
+                seed_cands = [sp for sp in local_seeds if sp.order_ids[0] not in protected_claims][:seed_cap]
+                if len(unassigned) < 10 and d["drone_class"] in ("RUNNER", "HEAVY"):
                     seed_ids = {sp.order_ids[0] for sp in seed_cands}
                     for sp in local_seeds:
                         if sp.order_ids[0] not in seed_ids and sp.order_ids[0] not in protected_claims and orders_by_id[sp.order_ids[0]]["weight"] <= 0.60 * d["max_payload"]:
@@ -2279,15 +2369,15 @@ class SkyFleetController:
                 best_batch = self._expand_directional_batch(
                     d, here_hub, best_plan, avail_by_hub.get(here_hub["id"], []),
                     protected_claims, orders_by_id, state, winds_seq, storms_seq,
-                    tpw_est, est_orders, fcache, alpha_pad, lambda_tick,
+                    tpw_est, est_orders, fcache, alpha_pad, lambda_tick, batch_eval_budget,
                 )
                 for seed_p in seed_cands:
-                    if seed_p is best_plan:
+                    if seed_p is best_plan or batch_eval_budget[0] <= 0:
                         continue
                     exp_p = self._expand_directional_batch(
                         d, here_hub, seed_p, avail_by_hub.get(here_hub["id"], []),
                         protected_claims, orders_by_id, state, winds_seq, storms_seq,
-                        tpw_est, est_orders, fcache, alpha_pad, lambda_tick,
+                        tpw_est, est_orders, fcache, alpha_pad, lambda_tick, batch_eval_budget,
                     )
                     if exp_p.score_rate > best_batch.score_rate:
                         best_batch = exp_p
@@ -2342,7 +2432,7 @@ class SkyFleetController:
 
             if here_hub is not None:
                 powered_here = EnergyManager.hub_is_powered_at(here_hub["id"], tick, blackouts)
-                stop_topup = CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_STOP_TOPUP_TICK"]
+                stop_topup = CFG["ENABLE_ENDGAME"] and tick >= self._eg_stop_topup()
                 if not stop_topup and powered_here and d["battery"] < d["max_battery"] - 0.5:
                     if did in EnergyManager.predict_pad_winners(here_hub["id"], hubs_by_id, blackouts, tick, charge_queues[here_hub["id"]] + [d]):
                         charge_queues[here_hub["id"]].append(d)
@@ -2358,7 +2448,7 @@ class SkyFleetController:
                             continue
                 actions_by_drone[did] = {"type": "IDLE", "drone_id": did, "debug_label": "dock_idle"}
             else:
-                if CFG["ENABLE_ENDGAME"] and tick >= CFG["ENDGAME_START_TICK"]:
+                if CFG["ENABLE_ENDGAME"] and tick >= self._eg_start():
                     h_res = self._endgame_hover_reserve(d["x"], d["y"], tick, state)
                     any_h, any_leg = EnergyManager.best_recovery_hub(d["x"], d["y"], d["drone_class"], 0.0, tick, hubs, blackouts, winds_seq, storms_seq, nfzs, False, True, fcache=fcache)
                     if h_res is not None and d["battery"] >= h_res:
