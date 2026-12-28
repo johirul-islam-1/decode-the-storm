@@ -14,6 +14,7 @@ Single standalone Python 3.9+ controller:
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any
 
@@ -66,7 +67,7 @@ CFG: dict[str, Any] = {
     "STEP_CRASH_BUFFER": 0.15,      # Covers 3-dp rounding + float eps
     "NFZ_INFLATE": 6.0,
     "STORM_INFLATE": 8.0,
-    "MAX_BATCH_SIZE": 2,
+    "MAX_BATCH_SIZE": 4,
     "STORM_STEER_PENALTY": 220.0,
 }
 
@@ -246,11 +247,13 @@ class LegResult:
 class SortiePlan:
     """Candidate dispatch plan for one drone."""
     __slots__ = ("hub_id", "order_ids", "pitstop_hub_id", "recovery_hub_id",
-                 "req_battery", "total_ticks", "total_battery", "score_rate", "label")
+                 "req_battery", "total_ticks", "total_battery", "score_rate",
+                 "total_pts", "eff_time", "ontime_count", "label")
 
     def __init__(self, hub_id: str, order_ids: list[str], pitstop_hub_id: str | None,
                  recovery_hub_id: str, req_battery: float, total_ticks: int,
-                 total_battery: float, score_rate: float, label: str = "sortie") -> None:
+                 total_battery: float, score_rate: float, label: str = "sortie",
+                 ontime_count: int = 0, total_pts: float = 0.0, eff_time: float = 1.0) -> None:
         self.hub_id = hub_id
         self.order_ids = order_ids
         self.pitstop_hub_id = pitstop_hub_id
@@ -259,6 +262,9 @@ class SortiePlan:
         self.total_ticks = total_ticks
         self.total_battery = total_battery
         self.score_rate = score_rate
+        self.total_pts = total_pts
+        self.eff_time = eff_time
+        self.ontime_count = ontime_count
         self.label = label
 
 
@@ -1041,6 +1047,7 @@ class SkyFleetController:
         self.delivered_count_est: int = 0
         self.useful_work_est: float = 0.0
         self.battery_used_est: float = 0.0
+        self.fleet_drain_ewma: float = 2.6 * max(1, len(config.get("drones", [])))
         self.prev_batteries: dict[str, float] = {}
         self.prev_loaded_orders: dict[str, dict[str, Any]] = {}
         self.pitstop_target: dict[str, str] = {}
@@ -1069,16 +1076,36 @@ class SkyFleetController:
                     self.useful_work_est += (old_o["weight"] + WORK_WEIGHT_FLOOR) * distance(oh["x"], oh["y"], old_o["x"], old_o["y"])
                 self.prev_loaded_orders.pop(oid, None)
 
+        tick_drain = 0.0
         for d in state["drones"]:
             prev_b = self.prev_batteries.get(d["id"])
             if prev_b is not None and d["battery"] < prev_b:
-                self.battery_used_est += prev_b - d["battery"]
+                diff = prev_b - d["battery"]
+                self.battery_used_est += diff
+                tick_drain += diff
             self.prev_batteries[d["id"]] = d["battery"]
+        if tick > 0:
+            self.fleet_drain_ewma = 0.85 * self.fleet_drain_ewma + 0.15 * tick_drain
 
     def _estimate_tpw_and_orders(self, tick: int) -> tuple[float, float]:
+        """Smoothed TPW_est & est_orders so Val/SLA/Early and Eff share true point units from tick 0."""
         seen_tpw = sum(self.seen_orders.values())
         frac = max(0.18, min(1.0, (tick + 20.0) / 220.0))
-        return max(32000.0, seen_tpw / frac), max(145.0, (len(self.seen_orders) + self.total_hidden_orders) / frac)
+        proj_tpw = seen_tpw / frac
+        proj_ord = (len(self.seen_orders) + self.total_hidden_orders) / frac
+        w_obs = clamp01(tick / 60.0)
+        tpw_est = max(32000.0, (1.0 - w_obs) * 45000.0 + w_obs * proj_tpw)
+        est_orders = max(145.0, (1.0 - w_obs) * 155.0 + w_obs * proj_ord)
+        return tpw_est, est_orders
+
+    def _compute_alpha_pad(self, state: dict[str, Any]) -> float:
+        """Dynamic charging opportunity-cost weight from queueing pad scarcity (>= 1.0)."""
+        tick, hubs, blackouts = state["tick"], state["hubs"], state["hub_blackouts"]
+        alive_n = max(1, sum(1 for d in state["drones"] if not d["crashed"]))
+        online_pads = sum(h["charge_pads"] for h in hubs if EnergyManager.hub_is_powered_at(h["id"], tick, blackouts))
+        pad_excess = max(0.0, (alive_n / max(1.0, float(online_pads))) - 1.0)
+        drain_ratio = self.fleet_drain_ewma / max(1.0, CHARGE_RATE_PER_TICK * max(1, online_pads))
+        return min(2.2, 1.0 + 0.55 * pad_excess + 0.45 * max(0.0, drain_ratio - 0.55))
 
     def _marginal_points(self, orders_seq: list[dict[str, Any]], deliv_ticks: list[int], load_tick: int,
                          delta_batt: float, tpw_est: float, est_orders: float) -> float:
@@ -1116,8 +1143,9 @@ class SkyFleetController:
         self, drone: dict[str, Any], hub: dict[str, Any], orders_seq: list[dict[str, Any]],
         state: dict[str, Any], winds_seq: list[dict[str, float]], storms_seq: list[list[dict[str, Any]]],
         tpw_est: float, est_orders: float, exact: bool = False, fcache: ForecastCache | None = None,
+        alpha_pad: float = 1.0,
     ) -> SortiePlan | None:
-        """Estimate and score a candidate 1- or 2-order sortie from hub."""
+        """Estimate and score a candidate 1..4-order sortie from hub."""
         tick, dclass, max_batt = state["tick"], drone["drone_class"], drone["max_battery"]
         nfzs, blackouts, hubs = state["no_fly_zones"], state["hub_blackouts"], state["hubs"]
 
@@ -1150,7 +1178,7 @@ class SkyFleetController:
                 break
             cur_t += leg.ticks
             flight_batt += leg.battery + 0.35
-            if cur_t >= self.max_ticks or cur_t > o["expire_tick"]:
+            if flight_batt > max_batt or cur_t >= self.max_ticks or cur_t > o["expire_tick"]:
                 valid_direct = False
                 break
             deliv_ticks.append(cur_t)
@@ -1170,14 +1198,20 @@ class SkyFleetController:
                             return None
                         chg_t = int(math.ceil((req_batt - drone["battery"]) / CHARGE_RATE_PER_TICK))
                     deliv_adj = [dt + chg_t for dt in deliv_ticks]
-                    if all(dt < self.max_ticks and dt <= o["expire_tick"] for o, dt in zip(orders_seq, deliv_adj)):
+                    exp_buf = 2 if (exact and len(orders_seq) >= 2) else 0
+                    if all(dt < self.max_ticks and dt <= o["expire_tick"] - exp_buf for o, dt in zip(orders_seq, deliv_adj)):
                         tot_b = app_b + flight_batt + rec_leg.battery
                         tot_t = app_t + chg_t + (cur_t - load_tick) + rec_leg.ticks
                         pts = self._marginal_points(orders_seq, deliv_adj, load_tick + chg_t, tot_b, tpw_est, est_orders)
                         if pts > 0.0:
+                            eff_t = max(1.0, float(tot_t) + alpha_pad * (tot_b / CHARGE_RATE_PER_TICK))
+                            dl_buf = 1 if (not exact and len(orders_seq) >= 2) else 0
+                            ot_cnt = sum(1 for o, dt in zip(orders_seq, deliv_adj) if dt <= o["deadline_tick"] - dl_buf)
                             lbl = f"batch_{len(orders_seq)}" if len(orders_seq) > 1 else f"load_{orders_seq[0]['priority'][:4]}"
-                            return SortiePlan(hub["id"], [o["id"] for o in orders_seq], None, rec_h["id"],
-                                              req_batt, tot_t, tot_b, pts / max(1.0, tot_t + tot_b / CHARGE_RATE_PER_TICK), lbl)
+                            return SortiePlan(
+                                hub["id"], [o["id"] for o in orders_seq], None, rec_h["id"],
+                                req_batt, tot_t, tot_b, pts / eff_t, lbl, ot_cnt, pts, eff_t,
+                            )
 
         # Option B: Pit-stop charging at intermediate powered hub (1-order long-range)
         if CFG["ENABLE_PITSTOP"] and len(orders_seq) == 1:
@@ -1218,17 +1252,103 @@ class SkyFleetController:
                 tot_t = app_t + src_chg + 1 + l1.ticks + mid_chg + l2.ticks + 1 + rec_leg.ticks
                 pts = self._marginal_points([o], [t_deliv], load_tick + src_chg, tot_b, tpw_est, est_orders)
                 if pts > 0.0:
+                    eff_t = max(1.0, float(tot_t) + alpha_pad * (tot_b / CHARGE_RATE_PER_TICK))
+                    ot_cnt = 1 if t_deliv <= o["deadline_tick"] else 0
                     cand = SortiePlan(hub["id"], [o["id"]], mid_h["id"], rec_h["id"], req_l1, tot_t, tot_b,
-                                      pts / max(1.0, tot_t + tot_b / CHARGE_RATE_PER_TICK), "pitstop")
+                                      pts / eff_t, "pitstop", ot_cnt, pts, eff_t)
                     if best_ps is None or cand.score_rate > best_ps.score_rate:
                         best_ps = cand
             return best_ps
         return None
 
+    def _expand_directional_batch(
+        self, drone: dict[str, Any], hub: dict[str, Any], seed_plan: SortiePlan,
+        avail_at_hub: list[dict[str, Any]], claimed_orders: set[str],
+        orders_by_id: dict[str, dict[str, Any]], state: dict[str, Any],
+        winds_seq: list[dict[str, float]], storms_seq: list[list[dict[str, Any]]],
+        tpw_est: float, est_orders: float, fcache: ForecastCache, alpha_pad: float,
+        lambda_tick: float,
+    ) -> SortiePlan:
+        """Expand a direct local seed up to 4 stops (2 for SCOUT / fast perishables) via Clarke-Wright detour & <=4! TSP."""
+        dclass = drone["drone_class"]
+        max_k = 2 if dclass == "SCOUT" else CFG["MAX_BATCH_SIZE"]
+        cur_plan = seed_plan
+        cur_orders = [orders_by_id[oid] for oid in cur_plan.order_ids]
+        hx, hy = hub["x"], hub["y"]
+        powered_here = EnergyManager.hub_is_powered_at(hub["id"], state["tick"], state["hub_blackouts"])
+        seed_ready = seed_plan.req_battery <= drone["battery"]
+
+        while len(cur_orders) < max_k:
+            if len(cur_orders) >= 2 and any(o["perishable"] and o["decay_rate"] >= 0.025 for o in cur_orders):
+                break
+            cur_w = sum(o["weight"] for o in cur_orders)
+            rem_w = drone["max_payload"] - cur_w
+            if rem_w < 1.0:
+                break
+
+            cur_ids = {o["id"] for o in cur_orders}
+            last_o = cur_orders[-1]
+            # Rank feasible mates by minimum geometric insertion detour (catches both nearby & en-route stops!)
+            mates: list[tuple[float, dict[str, Any]]] = []
+            for cand in avail_at_hub:
+                cid = cand["id"]
+                if cid in cur_ids or cid in claimed_orders or cand["weight"] > rem_w + 1e-6:
+                    continue
+                if len(cur_orders) >= 2 and cand["perishable"] and cand["decay_rate"] >= 0.025:
+                    continue
+                cx, cy = cand["x"], cand["y"]
+                o0 = cur_orders[0]
+                d_pre = distance(hx, hy, cx, cy) + distance(cx, cy, o0["x"], o0["y"]) - distance(hx, hy, o0["x"], o0["y"])
+                d_post = min(distance(cx, cy, co["x"], co["y"]) for co in cur_orders)
+                detour = min(d_pre, d_post, distance(last_o["x"], last_o["y"], cx, cy))
+                if detour > 360.0:
+                    continue
+                pri_w = PRIORITY_WEIGHTS.get(cand["priority"], 1.0)
+                mates.append((detour - 25.0 * pri_w, cand))
+
+            if not mates:
+                break
+            mates.sort(key=lambda pair: (pair[0], pair[1]["id"]))
+
+            cur_surplus = cur_plan.total_pts - lambda_tick * cur_plan.eff_time
+            best_next: SortiePlan | None = None
+            best_surplus = cur_surplus
+            max_allowed_batt = (
+                drone["battery"]
+                if not powered_here
+                else (min(drone["max_battery"], drone["battery"] + 3.0 * CHARGE_RATE_PER_TICK) if seed_ready else drone["max_battery"])
+            )
+
+            for _k, mate in mates[:6]:
+                trial_set = cur_orders + [mate]
+                for perm in itertools.permutations(trial_set):
+                    pb = self._evaluate_sortie(
+                        drone, hub, list(perm), state, winds_seq, storms_seq,
+                        tpw_est, est_orders, False, fcache=fcache, alpha_pad=alpha_pad,
+                    )
+                    if pb is None or pb.pitstop_hub_id is not None or pb.req_battery > max_allowed_batt:
+                        continue
+                    # Never sacrifice on-time SLA of existing stops
+                    if pb.ontime_count < cur_plan.ontime_count:
+                        continue
+                    surplus = pb.total_pts - lambda_tick * pb.eff_time
+                    extra_margin = 0.25 if (seed_ready and pb.req_battery > drone["battery"]) else 0.05
+                    if surplus > best_surplus + extra_margin:
+                        best_surplus = surplus
+                        best_next = pb
+
+            if best_next is None:
+                break
+            cur_plan = best_next
+            cur_orders = [orders_by_id[oid] for oid in cur_plan.order_ids]
+
+        return cur_plan
+
     def _safe_move_or_rtb(
         self, drone: dict[str, Any], gx: float, gy: float, state: dict[str, Any],
         winds_seq: list[dict[str, float]], storms_seq: list[list[dict[str, Any]]],
         label: str, is_rtb: bool = False, fcache: ForecastCache | None = None,
+        verified_drop_safe: bool = False,
     ) -> dict[str, Any]:
         """Execute Navigator steering with Hard Safety Gate crash protection."""
         tick, wind, storms, nfzs = state["tick"], state["wind"], state["storms"], state["no_fly_zones"]
@@ -1266,7 +1386,7 @@ class SkyFleetController:
                 return {"type": "MOVE", "drone_id": did, "x": ax2, "y": ay2, "debug_label": "rtb_safe"}
             return {"type": "IDLE", "drone_id": did, "debug_label": "rtb_safe"}
 
-        if is_rtb:
+        if is_rtb or verified_drop_safe:
             return {"type": "MOVE", "drone_id": did, "x": ax, "y": ay, "debug_label": eff_label}
 
         # In-flight Safety Gate: ensure (nx, ny) retains safe return to a powered hub
@@ -1300,10 +1420,27 @@ class SkyFleetController:
         if not cargo_orders:
             return {"type": "IDLE", "drone_id": did, "debug_label": "idle"}
 
-        if len(cargo_orders) == 2:
-            o0, o1 = cargo_orders[0], cargo_orders[1]
-            if (o1["deadline_tick"] - tick) - 0.1 * distance(drone["x"], drone["y"], o1["x"], o1["y"]) < (o0["deadline_tick"] - tick) - 0.1 * distance(drone["x"], drone["y"], o0["x"], o0["y"]):
-                cargo_orders = [o1, o0]
+        if 2 <= len(cargo_orders) <= 4:
+            best_seq = cargo_orders
+            best_val = -1e18
+            for perm in itertools.permutations(cargo_orders):
+                px, py, pt, pw_cur = drone["x"], drone["y"], tick, drone["payload_weight"]
+                val_acc = 0.0
+                for co in perm:
+                    lg = Navigator.fast_estimate_leg(px, py, co["x"], co["y"], DELIVERY_RADIUS, drone["drone_class"], pw_cur, winds_seq[0], storms_seq[0], nfzs, pt)
+                    pt += lg.ticks
+                    base_v = co["base_reward"] * PRIORITY_WEIGHTS.get(co["priority"], 1.0)
+                    if pt > co["expire_tick"] or pt >= self.max_ticks:
+                        val_acc -= 1000.0 + base_v
+                    else:
+                        fr = max(PERISHABLE_MIN_FRESHNESS, 1.0 - co["decay_rate"] * max(0, pt - (co["first_loaded_tick"] or tick))) if co["perishable"] else 1.0
+                        val_acc += base_v * fr * (3.0 if pt <= co["deadline_tick"] else 1.0) - 2.0 * lg.ticks
+                    pt += 1
+                    px, py, pw_cur = lg.end_x, lg.end_y, max(0.0, pw_cur - co["weight"])
+                if val_acc > best_val:
+                    best_val = val_acc
+                    best_seq = list(perm)
+            cargo_orders = best_seq
         else:
             cargo_orders.sort(key=lambda o: (o["deadline_tick"], distance(drone["x"], drone["y"], o["x"], o["y"]), o["id"]))
         target_o = cargo_orders[0]
@@ -1337,7 +1474,10 @@ class SkyFleetController:
             self.pitstop_target.pop(did, None)
             ex, ey = PhysicsTwin.edge_target(drone["x"], drone["y"], target_o["x"], target_o["y"], CFG["DELIV_EDGE_DIST"])
             lbl = f"batch_{len(cargo_orders)}" if len(cargo_orders) > 1 else f"drop_{target_o['priority'][:4]}"
-            return self._safe_move_or_rtb(drone, ex, ey, state, winds_seq, storms_seq, lbl, is_rtb=False, fcache=fcache)
+            return self._safe_move_or_rtb(
+                drone, ex, ey, state, winds_seq, storms_seq, lbl,
+                is_rtb=False, fcache=fcache, verified_drop_safe=True,
+            )
 
         # 3. Pit-stop charge (re-verify reachability every tick so wind/NFZ never strands drone!)
         here_hub = next((h for h in hubs if distance(drone["x"], drone["y"], h["x"], h["y"]) <= HUB_DOCK_RADIUS), None)
@@ -1382,7 +1522,9 @@ class SkyFleetController:
 
         ps_hub = hubs_by_id[ps_hid]
         if distance(drone["x"], drone["y"], ps_hub["x"], ps_hub["y"]) <= HUB_DOCK_RADIUS:
-            return {"type": "CHARGE", "drone_id": did, "hub_id": ps_hid, "debug_label": "pitstop"} if EnergyManager.hub_is_powered_at(ps_hid, tick, blackouts) else {"type": "IDLE", "drone_id": did, "debug_label": "pitstop"}
+            if drone["battery"] < drone["max_battery"] - 0.1 and EnergyManager.hub_is_powered_at(ps_hid, tick, blackouts):
+                return {"type": "CHARGE", "drone_id": did, "hub_id": ps_hid, "debug_label": "pitstop"}
+            return {"type": "IDLE", "drone_id": did, "debug_label": "pitstop"}
         ex, ey = PhysicsTwin.edge_target(drone["x"], drone["y"], ps_hub["x"], ps_hub["y"], CFG["HUB_EDGE_DIST"])
         return self._safe_move_or_rtb(drone, ex, ey, state, winds_seq, storms_seq, "pitstop", is_rtb=True, fcache=fcache)
 
@@ -1395,6 +1537,9 @@ class SkyFleetController:
         available = [o for o in state["orders"] if o["status"] == "AVAILABLE"]
         blackouts, nfzs = state["hub_blackouts"], state["no_fly_zones"]
         tpw_est, est_orders = self._estimate_tpw_and_orders(tick)
+        alpha_pad = self._compute_alpha_pad(state)
+        alive_n = max(1, sum(1 for d in state["drones"] if not d["crashed"]))
+        lambda_tick = 0.17 + 0.11 * clamp01(len(available) / max(1.0, 2.5 * alive_n))
 
         winds_seq, storms_seq = PhysicsTwin.precompute_forecast(
             tick, state["wind"], state["wind_forecast"], state["storms"], self.first_warn_ticks, horizon=20
@@ -1458,6 +1603,7 @@ class SkyFleetController:
             best_plan: SortiePlan | None = None
             cand_hubs = ([here_hub] if here_hub is not None else []) + [h for h in hubs if here_hub is None or h["id"] != here_hub["id"]]
 
+            local_seeds: list[SortiePlan] = []
             for h in cand_hubs:
                 h_orders = [o for o in avail_by_hub.get(h["id"], []) if o["id"] not in claimed_orders and o["weight"] <= d["max_payload"] + 1e-6]
                 if not h_orders:
@@ -1467,36 +1613,64 @@ class SkyFleetController:
                     if heavy_only:
                         h_orders = heavy_only + [o for o in h_orders if o["weight"] <= 7.5]
                 for o1 in h_orders[:8]:
-                    p1 = self._evaluate_sortie(d, h, [o1], state, winds_seq, storms_seq, tpw_est, est_orders, False, fcache=fcache)
-                    if p1 is not None and (best_plan is None or p1.score_rate > best_plan.score_rate):
-                        best_plan = p1
+                    p1 = self._evaluate_sortie(d, h, [o1], state, winds_seq, storms_seq, tpw_est, est_orders, False, fcache=fcache, alpha_pad=alpha_pad)
+                    if p1 is not None:
+                        if here_hub is not None and h["id"] == here_hub["id"] and p1.pitstop_hub_id is None:
+                            local_seeds.append(p1)
+                        if best_plan is None or p1.score_rate > best_plan.score_rate:
+                            best_plan = p1
                 if here_hub is not None and h["id"] == here_hub["id"] and best_plan is not None:
                     break
 
-            # Quick same-hub 2-order batch expansion if launching now
-            if (CFG["ENABLE_BATCHING"] and best_plan is not None and best_plan.pitstop_hub_id is None
-                    and here_hub is not None and best_plan.hub_id == here_hub["id"] and d["battery"] >= best_plan.req_battery):
-                o1 = orders_by_id[best_plan.order_ids[0]]
-                rem_w = d["max_payload"] - o1["weight"]
-                if rem_w >= 1.0:
-                    mates = sorted(
-                        [o2 for o2 in avail_by_hub.get(here_hub["id"], []) if o2["id"] != o1["id"] and o2["id"] not in claimed_orders and o2["weight"] <= rem_w + 1e-6],
-                        key=lambda o2: (distance(o1["x"], o1["y"], o2["x"], o2["y"]), o2["id"]),
+            # Directional 2..4-order Clarke-Wright batch expansion with Lagrangian net surplus (<=4! TSP)
+            best_single_local = best_plan if (here_hub is not None and best_plan is not None and best_plan.hub_id == here_hub["id"]) else None
+            if (CFG["ENABLE_BATCHING"] and local_seeds
+                    and here_hub is not None and best_plan is not None
+                    and best_plan.hub_id == here_hub["id"] and best_plan.pitstop_hub_id is None):
+                local_seeds.sort(key=lambda sp: -sp.score_rate)
+                seed_cands = list(local_seeds[:2])
+                if d["drone_class"] in ("RUNNER", "HEAVY"):
+                    seed_ids = {sp.order_ids[0] for sp in seed_cands}
+                    for sp in local_seeds[2:]:
+                        if sp.order_ids[0] not in seed_ids and orders_by_id[sp.order_ids[0]]["weight"] <= 0.60 * d["max_payload"]:
+                            seed_cands.append(sp)
+                            break
+                best_batch = self._expand_directional_batch(
+                    d, here_hub, best_plan, avail_by_hub.get(here_hub["id"], []),
+                    claimed_orders, orders_by_id, state, winds_seq, storms_seq,
+                    tpw_est, est_orders, fcache, alpha_pad, lambda_tick,
+                )
+                for seed_p in seed_cands:
+                    if seed_p is best_plan:
+                        continue
+                    exp_p = self._expand_directional_batch(
+                        d, here_hub, seed_p, avail_by_hub.get(here_hub["id"], []),
+                        claimed_orders, orders_by_id, state, winds_seq, storms_seq,
+                        tpw_est, est_orders, fcache, alpha_pad, lambda_tick,
                     )
-                    best_batch = best_plan
-                    for o2 in mates[:5]:
-                        for seq in ([o1, o2], [o2, o1]):
-                            pb = self._evaluate_sortie(d, here_hub, seq, state, winds_seq, storms_seq, tpw_est, est_orders, False, fcache=fcache)
-                            if pb is not None and pb.req_battery <= d["battery"] and pb.score_rate > best_batch.score_rate * 1.02:
-                                best_batch = pb
-                    best_plan = best_batch
+                    if exp_p.score_rate > best_batch.score_rate:
+                        best_batch = exp_p
+                best_plan = best_batch
 
-            # Exact verification of local sortie before LOAD
+            # Exact verification of local sortie before LOAD / CHARGE (batch must beat exact single-order seed)
             if best_plan is not None and here_hub is not None and best_plan.hub_id == here_hub["id"]:
                 seq_objs = [orders_by_id[oid] for oid in best_plan.order_ids]
-                ver = self._evaluate_sortie(d, here_hub, seq_objs, state, winds_seq, storms_seq, tpw_est, est_orders, True, fcache=fcache)
-                if ver is None and len(seq_objs) > 1:
-                    ver = self._evaluate_sortie(d, here_hub, [seq_objs[0]], state, winds_seq, storms_seq, tpw_est, est_orders, True, fcache=fcache)
+                ver = self._evaluate_sortie(d, here_hub, seq_objs, state, winds_seq, storms_seq, tpw_est, est_orders, True, fcache=fcache, alpha_pad=alpha_pad)
+                while ver is None and len(seq_objs) > 1:
+                    seq_objs = seq_objs[:-1]
+                    ver = self._evaluate_sortie(d, here_hub, seq_objs, state, winds_seq, storms_seq, tpw_est, est_orders, True, fcache=fcache, alpha_pad=alpha_pad)
+                if ver is not None and len(ver.order_ids) > 1 and best_single_local is not None:
+                    s_obj = [orders_by_id[best_single_local.order_ids[0]]]
+                    ver_s = self._evaluate_sortie(d, here_hub, s_obj, state, winds_seq, storms_seq, tpw_est, est_orders, True, fcache=fcache, alpha_pad=alpha_pad)
+                    if ver_s is not None:
+                        surp_b = ver.total_pts - lambda_tick * ver.eff_time
+                        surp_s = ver_s.total_pts - lambda_tick * ver_s.eff_time
+                        extra_chg_ticks = max(0.0, (ver.req_battery - d["battery"]) / CHARGE_RATE_PER_TICK)
+                        s_ready = ver_s.req_battery <= d["battery"]
+                        if (ver.ontime_count < ver_s.ontime_count
+                                or surp_b <= surp_s
+                                or (s_ready and extra_chg_ticks > 3.0)):
+                            ver = ver_s
                 best_plan = ver
 
             if best_plan is not None:
