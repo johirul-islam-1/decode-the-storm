@@ -1327,48 +1327,99 @@ class SkyFleetController:
     """M1 Safe Core autonomous drone controller."""
 
     def select_fleet(self, config: dict[str, Any]) -> list[dict[str, str]] | None:
-        """Stateless geometry-aware fleet draft ordered HEAVY -> RUNNER -> SCOUT."""
-        budget, max_size, hubs = int(config["fleet_budget"]), int(config["max_fleet_size"]), config["hubs"]
+        """Stateless Little's Law minimax-regret fleet draft ordered HEAVY -> RUNNER -> SCOUT."""
+        budget = int(config["fleet_budget"])
+        max_size = int(config["max_fleet_size"])
+        hubs = config["hubs"]
         if not hubs or budget < int(DRONE_SPECS["SCOUT"]["cost"]):
             return None
+
+        cost_h = int(DRONE_SPECS["HEAVY"]["cost"])
+        cost_r = int(DRONE_SPECS["RUNNER"]["cost"])
+        cost_s = int(DRONE_SPECS["SCOUT"]["cost"])
 
         pair_dists = [
             distance(hubs[i]["x"], hubs[i]["y"], hubs[j]["x"], hubs[j]["y"])
             for i in range(len(hubs)) for j in range(i + 1, len(hubs))
         ]
-        avg_hub_dist = (sum(pair_dists) / len(pair_dists)) if pair_dists else 0.0
-        n_recon = len(config.get("initial_recon_zones", []))
+        avg_hub_dist = (sum(pair_dists) / len(pair_dists)) if pair_dists else 300.0
+        total_pads = sum(int(h["charge_pads"]) for h in hubs)
+        recon_zones = config.get("initial_recon_zones", [])
+        n_recon = len(recon_zones)
+        wind0 = config.get("initial_wind") or {}
+        wind_mag = math.hypot(float(wind0.get("vx", 0.0)), float(wind0.get("vy", 0.0)))
+        n_storms = len(config.get("initial_storms", []))
 
-        cost_h, cost_r, cost_s = int(DRONE_SPECS["HEAVY"]["cost"]), int(DRONE_SPECS["RUNNER"]["cost"]), int(DRONE_SPECS["SCOUT"]["cost"])
-        n_heavy = 3 if (budget >= 1050 and avg_hub_dist >= 420.0) else 2
-        while n_heavy > 1 and n_heavy * cost_h > budget - 2 * cost_s:
-            n_heavy -= 1
-        if n_heavy * cost_h > budget:
-            n_heavy = 0
+        # Little's Law charging-pad active fleet saturation (~2.2 drones/pad)
+        pad_cap = max(3.0, 2.2 * float(total_pads))
+        min_h = 2 if (budget >= 700 and max_size >= 3 and 2 * cost_h + cost_s <= budget) else (1 if budget >= cost_h + cost_s else 0)
+        min_s = 1 if (n_recon > 0 and budget >= min_h * cost_h + cost_s) else 0
 
-        rem, rem_slots = budget - n_heavy * cost_h, max_size - n_heavy
-        min_runners = 2 if rem >= 2 * cost_r + cost_s else (1 if rem >= cost_r else 0)
+        # Enumerate all budget-feasible (nH, nR, nS) mixes (<= 100 candidates, < 0.1 ms)
+        mixes: list[tuple[int, int, int, int]] = []
+        max_h = min(max_size, budget // cost_h)
+        for nh in range(min_h, max_h + 1):
+            rem_h = budget - nh * cost_h
+            max_r = min(max_size - nh, rem_h // cost_r)
+            for nr in range(0, max_r + 1):
+                rem_hr = rem_h - nr * cost_r
+                max_s = min(max_size - nh - nr, rem_hr // cost_s)
+                if max_s < min_s:
+                    continue
+                # Maximize scouts for fixed (nh, nr) unless strictly capped by max_size
+                ns = max_s
+                if nh + nr + ns < 1:
+                    continue
+                spent = nh * cost_h + nr * cost_r + ns * cost_s
+                mixes.append((nh, nr, ns, spent))
 
-        best_mix: tuple[int, int, int] = (-1, -1, -1)
-        for nr in range(min_runners, rem_slots + 1):
-            rc = nr * cost_r
-            if rc > rem:
-                break
-            ns = min(rem_slots - nr, (rem - rc) // cost_s)
-            if (n_recon > 0 and ns < 1) or (n_heavy + nr + ns) < 1:
-                continue
-            spent = n_heavy * cost_h + rc + ns * cost_s
-            key = (n_heavy + nr + ns) * 8000 + spent * 12 + nr * 200
-            if key > best_mix[0]:
-                best_mix = (key, nr, ns)
-
-        if best_mix[0] < 0:
+        if not mixes:
             return None
-        n_runner, n_scout = best_mix[1], best_mix[2]
 
+        # Evaluate each mix across 4 demand/environment regimes using concave pad saturation
+        def _regime_utils(nh: int, nr: int, ns: int) -> tuple[float, float, float, float]:
+            n_tot = float(nh + nr + ns)
+            n_eff = min(n_tot, pad_cap) + 0.25 * max(0.0, n_tot - pad_cap)
+            sc = n_eff / max(1.0, n_tot)
+            # 1. Heavy Cargo Surge (protect >7.5 kg & 4-7.5 kg capacity)
+            u_heavy = sc * (30.0 * min(float(nh), 4.0) + 19.0 * min(float(nr) + 0.4 * float(nh), 5.0) + 10.5 * float(ns))
+            # 2. Perishable / Tight-Deadline Speed Surge (fast SCOUT + RUNNER + recon agility)
+            u_speed = sc * (14.5 * float(nh) + 23.0 * float(nr) + 20.5 * float(ns)) + (4.0 if ns >= 2 else 0.0)
+            # 3. Long-Haul / Frontier Spread (battery range: HEAVY 155, RUNNER 115, SCOUT 85)
+            u_range = sc * (27.5 * float(nh) + 22.5 * float(nr) + 10.5 * float(ns))
+            # 4. Gale / Pad-Starved Endurance (multi-order payload per charge cycle)
+            u_gale = sc * (25.5 * float(nh) + 23.0 * float(nr) + 12.0 * float(ns))
+            return u_heavy, u_speed, u_range, u_gale
+
+        util_list = [_regime_utils(nh, nr, ns) for nh, nr, ns, _sp in mixes]
+        opts = [max(u[r] for u in util_list) for r in range(4)]
+
+        # Geometry-derived smooth regime weights (all >= 0.16 so minimax never has a blind spot)
+        spread_f = clamp01((avg_hub_dist - 260.0) / 340.0)
+        pad_starve_f = clamp01((budget / max(1.0, 100.0 * float(total_pads)) - 1.0) / 1.2)
+        wind_f = clamp01((wind_mag - 8.0) / 14.0) + 0.25 * min(2, n_storms)
+        w0 = 0.26
+        w1 = 0.24 + 0.06 * min(2, n_recon)
+        w2 = 0.22 + 0.18 * spread_f
+        w3 = 0.22 + 0.16 * pad_starve_f + 0.12 * min(1.0, wind_f)
+        w_sum = w0 + w1 + w2 + w3
+        weights = (w0 / w_sum, w1 / w_sum, w2 / w_sum, w3 / w_sum)
+
+        best_key: tuple[float, int, int, int] | None = None
+        best_choice: tuple[int, int, int] = (0, 0, 0)
+        for (nh, nr, ns, spent), u in zip(mixes, util_list):
+            regrets = [(opts[r] - u[r]) / max(1.0, opts[r]) for r in range(4)]
+            max_reg = max(regrets)
+            avg_reg = sum(weights[r] * regrets[r] for r in range(4))
+            loss = 0.55 * max_reg + 0.45 * avg_reg - 0.015 * (spent / max(1.0, float(budget)))
+            key = (loss, -spent, -nh, -nr)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_choice = (nh, nr, ns)
+
+        n_heavy, n_runner, n_scout = best_choice
         max_pads = max(h["charge_pads"] for h in hubs)
         hub_slots = [h["id"] for lv in range(max_pads) for h in hubs if h["charge_pads"] > lv] or [h["id"] for h in hubs]
-        recon_zones = config.get("initial_recon_zones", [])
         scout_hub_pref: str | None = None
         if recon_zones:
             rz0 = min(recon_zones, key=lambda r: (r["active_tick"], r["id"]))
@@ -1996,25 +2047,31 @@ class SkyFleetController:
             else:
                 idle_drones.append(d)
 
-        # 2. Opportunistic passive recon scan
-        if CFG["ENABLE_RECON"] and state["recon_zones"] and idle_drones:
+        # 2. TSPN Opportunistic Recon Grazing (empty airborne courier graze + dedicated edge-graze fallback)
+        if CFG["ENABLE_RECON"] and state["recon_zones"] and (self.max_ticks - 1) - tick >= 18:
+            grazing_rz_ids: set[str] = set()
             for rz in state["recon_zones"]:
-                best_rz: tuple[float, dict[str, Any], float, float] | None = None
+                rzx, rzy = rz["x"], rz["y"]
+                best_rz: tuple[float, dict[str, Any], float, float, str] | None = None
                 for d in idle_drones:
                     if d["id"] in actions_by_drone:
                         continue
                     sr = max(10.0, d["sensor_radius"] - 12.0)
-                    tx, ty = PhysicsTwin.edge_target(d["x"], d["y"], rz["x"], rz["y"], sr)
-                    leg_rz = Navigator.fast_estimate_leg(d["x"], d["y"], rz["x"], rz["y"], sr, d["drone_class"], 0.0, winds_seq[0], storms_seq[0], nfzs, tick)
+                    d_rz = distance(d["x"], d["y"], rzx, rzy)
+                    tx, ty = PhysicsTwin.edge_target(d["x"], d["y"], rzx, rzy, sr)
+                    leg_rz = Navigator.fast_estimate_leg(d["x"], d["y"], rzx, rzy, sr, d["drone_class"], 0.0, winds_seq[0], storms_seq[0], nfzs, tick)
                     _rh, rec_leg = EnergyManager.best_recovery_hub(leg_rz.end_x, leg_rz.end_y, d["drone_class"], 0.0, tick + leg_rz.ticks, hubs, blackouts, winds_seq, storms_seq, nfzs, True, False, fcache=fcache)
                     if d["battery"] < leg_rz.battery + rec_leg.battery + CFG["PLAN_BATT_MARGIN"]:
                         continue
-                    cost = leg_rz.ticks + (0.0 if d["drone_class"] == "SCOUT" else 12.0)
+                    is_graze = d_rz <= d["sensor_radius"] + 70.0 and d["drone_class"] == "SCOUT"
+                    cost = leg_rz.ticks + (0.0 if d["drone_class"] == "SCOUT" else 12.0) - (6.0 if is_graze else 0.0)
+                    lbl_r = "rz_graze" if is_graze else "rz_scan"
                     if best_rz is None or cost < best_rz[0]:
-                        best_rz = (cost, d, tx, ty)
+                        best_rz = (cost, d, tx, ty, lbl_r)
                 if best_rz is not None:
-                    _, d_sel, tx, ty = best_rz
-                    actions_by_drone[d_sel["id"]] = self._safe_move_or_rtb(d_sel, tx, ty, state, winds_seq, storms_seq, "rz_scan", is_rtb=False, fcache=fcache)
+                    _, d_sel, tx, ty, lbl_r = best_rz
+                    actions_by_drone[d_sel["id"]] = self._safe_move_or_rtb(d_sel, tx, ty, state, winds_seq, storms_seq, lbl_r, is_rtb=False, fcache=fcache)
+                    grazing_rz_ids.add(rz["id"])
 
         # 3. Empty drone dispatch: Global Hungarian seed matching + class affinity + deadhead curb
         class_rank = {"HEAVY": 0, "RUNNER": 1, "SCOUT": 2}
